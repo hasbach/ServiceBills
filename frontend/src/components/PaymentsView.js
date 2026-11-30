@@ -648,6 +648,8 @@ const PaymentListRow = React.memo(function PaymentListRow({
 const PaymentsView = () => {
     const { user, apiService, setSnackbar, hasModule, modules } = useAppContext();
     const parsedRoles = user?.role ? user.role.split(',').map(r => r.trim().toLowerCase()) : [];
+    const isScopedCollector = parsedRoles.includes('collector')
+        && !parsedRoles.some(role => ['admin', 'finance', 'cashier'].includes(role));
     // On this page an office 'cashier' has exactly a collector's rights
     // (collect, never confirm receipt -- see mark_payment_as_paid), so fold
     // it in rather than repeating 'cashier' next to every collector check.
@@ -791,11 +793,14 @@ const PaymentsView = () => {
 
     const [collectors, setCollectors] = useState([]);
     useEffect(() => {
-        apiService.fetchUsers().then(res => {
-            const users = res.data || [];
-            setCollectors(users.filter(u => u.role && (u.role.includes('collector') || u.role.includes('cashier'))));
-        }).catch(err => console.error("Error fetching users", err));
-    }, [apiService]);
+        if (isScopedCollector) {
+            setCollectors([]);
+            return;
+        }
+        apiService.fetchPaymentCollectors().then(res => {
+            setCollectors(res.data || []);
+        }).catch(err => console.error("Error fetching collectors", err));
+    }, [apiService, isScopedCollector]);
 
     const [newPayment, setNewPayment] = useState({
         customer_id: '',
@@ -853,6 +858,10 @@ const PaymentsView = () => {
         setLoading(true);
         try {
             const params = { ...filters };
+            if (isScopedCollector) {
+                delete params.collected_by;
+                delete params.collected_date;
+            }
             if (currentTab === 1) { // If on 'Unpaid' tab, force status to unpaid
                 params.status = 'unpaid';
             } /*else { // If on 'All Payments' tab, clear status filter
@@ -881,7 +890,7 @@ const PaymentsView = () => {
         } finally {
             setLoading(false);
         }
-    }, [filters, currentTab, apiService, setSnackbar]);
+    }, [filters, currentTab, apiService, setSnackbar, isScopedCollector]);
 
     const fetchCustomerBalance = useCallback(async (customerId) => {
         try {
@@ -1827,34 +1836,41 @@ const handlePrint = () => {
                             size="small"
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={3}>
-                        <TextField
-                            select
-                            fullWidth
-                            label="Collector"
-                            name="collected_by"
-                            value={filters.collected_by}
-                            onChange={handleFilterChange}
-                            size="small"
-                        >
-                            <MenuItem value=""><em>All Collectors</em></MenuItem>
-                            {collectors.map(c => (
-                                <MenuItem key={c.id} value={c.id}>{c.username}</MenuItem>
-                            ))}
-                        </TextField>
-                    </Grid>
-                    <Grid item xs={12} sm={6} md={3}>
-                        <TextField
-                            fullWidth
-                            type="date"
-                            label="Collected Date"
-                            name="collected_date"
-                            value={filters.collected_date}
-                            onChange={handleFilterChange}
-                            InputLabelProps={{ shrink: true }}
-                            size="small"
-                        />
-                    </Grid>
+                    {!isScopedCollector && (
+                        <>
+                            <Grid item xs={12} sm={6} md={3}>
+                                <TextField
+                                    select
+                                    fullWidth
+                                    label="Collector"
+                                    name="collected_by"
+                                    value={filters.collected_by}
+                                    SelectProps={{ displayEmpty: true }}
+                                    InputLabelProps={{ shrink: true }}
+                                    onChange={handleFilterChange}
+                                    size="small"
+                                >
+                                    <MenuItem value=""><em>&nbsp;</em></MenuItem>
+                                    <MenuItem value="all">All Collectors</MenuItem>
+                                    {collectors.map(c => (
+                                        <MenuItem key={c.id} value={c.id}>{c.full_name || c.username}</MenuItem>
+                                    ))}
+                                </TextField>
+                            </Grid>
+                            <Grid item xs={12} sm={6} md={3}>
+                                <TextField
+                                    fullWidth
+                                    type="date"
+                                    label="Collected Date"
+                                    name="collected_date"
+                                    value={filters.collected_date}
+                                    onChange={handleFilterChange}
+                                    InputLabelProps={{ shrink: true }}
+                                    size="small"
+                                />
+                            </Grid>
+                        </>
+                    )}
                     <Grid item xs={12}>
                         <DebouncedSearchInput
                             fullWidth

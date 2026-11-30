@@ -81,7 +81,7 @@ Text replies are written in natural, short, spoken Lebanese Arabic (not Modern S
 - **FR-009**: When the customer sent a voice note and voice synthesis succeeds, the system MUST send only the voice reply; it MUST send the text reply only if synthesis fails. The text is still recorded in the Inbox.
 - **FR-010**: Text sent to voice synthesis MUST be stripped of URLs, emojis, markdown symbols and the ticket-number line.
 - **FR-011**: Failed voice transcription MUST produce a one-time Lebanese request to type the message, not the generic menu.
-- **FR-000 (scope gate)**: ALL behaviour changes in this spec (FR-001..FR-011) MUST apply ONLY to tenants listed in a server setting `CS_AGENT_V2_TENANTS` (comma-separated tenant ids or slugs, case-insensitive, empty = no tenant). It will be set to the DeltaNet tenant. Every other tenant MUST keep today's agent behaviour byte-for-byte.
+- **FR-000 (scope)**: ALL behaviour changes in this spec apply to EVERY tenant that has the CS AI agent activated. No per-tenant setting or allow-list.
 - **FR-012**: Existing behaviours MUST be preserved: duplicate-webhook protection, pause/auto-reply switches, handoff-claim ticket guard, tenant isolation of settings and caches.
 
 ### Key Entities
@@ -101,7 +101,7 @@ Text replies are written in natural, short, spoken Lebanese Arabic (not Modern S
 
 ## Assumptions
 
-- Owner decision (2026-12-01): the AI-agent changes are for the DeltaNet tenant only; the collector change (spec 003) is for all tenants.
+- Owner decision (2026-12-01, revised): no tenant settings change; the AI-agent improvements apply to every tenant with the agent activated (DeltaNet included). The collector change (spec 003) is also for all tenants.
 
 - The DeltaNet tenant has (or will have) a Gemini key configured; the exact production failure cause was not verified from logs, so all likely causes found in code are addressed.
 - Voice synthesis voice/model selection is left as configured by the tenant; only the text fed into it is cleaned.
