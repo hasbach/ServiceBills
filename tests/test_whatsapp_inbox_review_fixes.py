@@ -192,13 +192,13 @@ def test_record_ai_reply_records_voice(app, client, voice_result, expected_wamid
     make_tenant(client, "Biz V" + str(expected_wamid), "v_admin_" + str(bool(expected_wamid)))
     tid = _tid(app, "v_admin_" + str(bool(expected_wamid)))
     with app.app_context():
-        failed = wi.record_ai_reply(appmod, tid, "96170100400", reply_text="hello", text_wamid="wamid.T1",
-                                    text_ok=True, text_error=None, voice_result=voice_result)
+        failed = wi.record_ai_reply(appmod, tid, "96170100400", reply_text="hello", text_wamid=None,
+                                    text_ok=False, text_error=None, voice_result=voice_result)
         assert failed is False
         audio = appmod.WhatsAppMessage.query.filter_by(sender="ai", msg_type="audio").all()
         assert len(audio) == 1
         assert audio[0].transcript == "hello" and audio[0].wa_message_id == expected_wamid
-        assert appmod.WhatsAppMessage.query.filter_by(sender="ai", msg_type="text").count() == 1
+        assert appmod.WhatsAppMessage.query.filter_by(sender="ai", msg_type="text").count() == 0
 
 
 # --- 5. audit-log failure must not poison the inbox record -------------------

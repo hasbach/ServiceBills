@@ -12421,6 +12421,10 @@ def whatsapp_webhook():
                                 cs_agent_active = True
 
                         ai_will_run = bool(cs_agent_active and _ai_cs_on and getattr(settings, 'auto_reply_enabled', True))
+                        if ai_will_run and msg_type not in (
+                            'text', 'audio', 'voice', 'image', 'video', 'document', 'location', 'interactive', 'button'
+                        ):
+                            continue
                         ai_paused = False
                         if inbox_conv is not None:
                             try:
@@ -12465,11 +12469,12 @@ def whatsapp_webhook():
                                 _text = msg_text
                                 _is_voice = bool(msg_type in ['audio', 'voice'])
                                 _settings_id = settings.id
+                                _inbox_message_id = inbox_msg.id if inbox_msg is not None else None
 
                                 def _run_ai_reply(
                                     appmod=_appmod, tenant_id=_tenant_id, sender=_sender,
                                     customer_id=_customer_id, text=_text, is_voice=_is_voice,
-                                    settings_id=_settings_id
+                                    settings_id=_settings_id, inbox_message_id=_inbox_message_id
                                 ):
                                     try:
                                         stgs = appmod.db.session.get(appmod.WhatsAppSettings, settings_id)
@@ -12478,7 +12483,8 @@ def whatsapp_webhook():
                                         result = cs_agent_tools.handle_whatsapp_cs_ai_reply(
                                             appmod=appmod, tenant_id=tenant_id, sender_phone=sender,
                                             customer=cust, incoming_text=text, is_voice=is_voice,
-                                            settings=stgs, ticket=None)
+                                            settings=stgs, ticket=None,
+                                            current_message_id=inbox_message_id)
                                     except Exception:
                                         logging.exception("CS AI reply crashed")
                                         appmod.db.session.rollback()

@@ -1583,7 +1583,98 @@ CUSTOMER_MESSAGE_DELIMITER_START = "[CUSTOMER_MESSAGE]"
 CUSTOMER_MESSAGE_DELIMITER_END = "[/CUSTOMER_MESSAGE]"
 
 
-def _build_gemini_system_instruction(appmod, tenant_id, customer, user_msg_clean, is_admin):
+def _normalize_reply(text):
+    import unicodedata
+    return ''.join(c for c in unicodedata.normalize('NFKC', text or '').casefold()
+                   if unicodedata.category(c).startswith('L') and c != 'ـ')
+
+
+def _clean_for_speech(text):
+    text = re.sub(r'^.*(?:رقم تذكرة المتابعة|رقم التذكرة|ticket(?: number| id)?).*$', '', text or '', flags=re.M | re.I)
+    text = re.sub(r'!?\[([^]]+)\]\([^)]*\)', r'\1', text)
+    text = re.sub(r'https?://\S+|www\.\S+', '', text)
+    text = re.sub(r'^\s*(?:[-+•]|\d+[.)])\s+', '', text, flags=re.M)
+    import unicodedata
+    text = ''.join(c for c in text if unicodedata.category(c) not in ('So', 'Sk', 'Cf')
+                   and c not in '*_#~`>[]{}\ufe0f\u20e3')
+    return ' '.join(text.split())
+
+
+CONVERSATION_HISTORY_LIMIT = 12
+
+
+def _conversation_history(appmod, tenant_id, phone, current_message_id=None):
+    """Read durable Inbox history, including staff, before the current inbound."""
+    import whatsapp_inbox
+    conv = whatsapp_inbox.find_conversation_by_phone(appmod, tenant_id, phone)
+    if conv:
+        M = appmod.WhatsAppMessage
+        query = M.query.filter_by(tenant_id=tenant_id, conversation_id=conv.id)
+        if current_message_id is None:
+            current = query.order_by(M.id.desc()).first()
+            current_message_id = current.id if current and current.direction == 'in' else None
+        if current_message_id is not None:
+            query = query.filter(M.id < current_message_id)
+        rows = query.filter(M.status != 'failed', (M.text.isnot(None)) | (M.transcript.isnot(None))).order_by(M.id.desc()).limit(CONVERSATION_HISTORY_LIMIT).all()
+        if rows:
+            return [{'direction': m.direction, 'sender': m.sender,
+                     'transcript': ('[موظف]: ' if m.direction == 'out' and m.sender in ('admin', 'phone') else '')
+                     + (m.text or m.transcript or ''), 'created_at': m.created_at}
+                    for m in reversed(rows)]
+        if query.first() is not None:
+            return []
+    S, L = appmod.CSAgentSession, appmod.CSAgentMessageLog
+    rows = L.query.join(S, L.session_id == S.id).filter(
+        S.tenant_id == tenant_id, S.channel == 'whatsapp', S.caller_identifier == phone,
+        L.tenant_id == tenant_id).order_by(L.id.desc()).limit(CONVERSATION_HISTORY_LIMIT).all()
+    return [{'direction': m.direction, 'sender': 'ai' if m.direction == 'out' else 'customer',
+             'transcript': m.transcript, 'created_at': m.created_at} for m in reversed(rows)]
+
+
+def _recent_outgoing(appmod, tenant_id, phone):
+    """Outgoing-only lookup keeps silent failures from pushing the sentinel out of history."""
+    import whatsapp_inbox
+    conv = whatsapp_inbox.find_conversation_by_phone(appmod, tenant_id, phone)
+    if conv:
+        M = appmod.WhatsAppMessage
+        rows = M.query.filter_by(tenant_id=tenant_id, conversation_id=conv.id, direction='out').filter(
+            M.status != 'failed').order_by(M.id.desc()).limit(50).all()
+        if rows:
+            return [{'sender': m.sender, 'transcript': m.text or m.transcript or '',
+                     'created_at': m.created_at} for m in reversed(rows)]
+    S, L = appmod.CSAgentSession, appmod.CSAgentMessageLog
+    rows = L.query.join(S, L.session_id == S.id).filter(
+        S.tenant_id == tenant_id, S.channel == 'whatsapp', S.caller_identifier == phone,
+        L.tenant_id == tenant_id, L.direction == 'out').order_by(L.id.desc()).limit(50).all()
+    return [{'sender': 'ai', 'transcript': m.transcript or '', 'created_at': m.created_at}
+            for m in reversed(rows)]
+
+
+def _business_name(appmod, tenant_id):
+    settings = appmod.BusinessSettings.query.filter_by(tenant_id=tenant_id).first()
+    tenant = appmod.db.session.get(appmod.Tenant, tenant_id)
+    return (settings.business_name if settings and settings.business_name else
+            getattr(tenant, 'name', None) or 'فريق الدعم')
+
+
+def _ask_for_registered_phone(appmod, tenant_id):
+    name = _business_name(appmod, tenant_id)
+    return f"فيك تبعتلي رقم خطك المسجّل عند {name} لنتأكد من حسابك؟"
+
+
+FALLBACK_REPLY = 'ثواني، رح خلّي حدا من الفريق يرجعلك.'
+TRANSCRIPTION_REPLY = 'ما قدرت إسمع الرسالة منيح، فيك تكتبلي ياها؟'
+MEDIA_REPLY = 'وصلتني الرسالة، شو بدك نساعدك فيها؟'
+
+
+def _flag_failure(appmod, tenant_id, phone):
+    import whatsapp_inbox
+    conv = whatsapp_inbox.upsert_conversation(appmod, tenant_id, phone)
+    whatsapp_inbox.flag_attention(conv, 'ai_failed')
+    appmod.db.session.commit()
+
+
+def _build_gemini_system_instruction(appmod, tenant_id, customer, user_msg_clean, is_admin, is_first_turn=True):
     customer_name = customer.name if (customer and getattr(customer, 'name', None)) else 'عميل'
 
     business_name = None
@@ -1602,7 +1693,6 @@ def _build_gemini_system_instruction(appmod, tenant_id, customer, user_msg_clean
 
     parts = [
         persona_line,
-        "بتحكي عربي لبناني عامي. ما بتستخدمي مصطلحات رسمية أو فصحى إلا لما الزبون يبدأ بالفصحى.",
         "بتفهمي إنجليزي وفرنساوي وبتجاوبي بنفس لغة الزبون.",
         "ما بتذكري للزبون إنك AI إلا إذا سألك مباشرة.",
         f"اسم الزبون (إذا معروف): {customer_name}",
@@ -1644,11 +1734,19 @@ def _build_gemini_system_instruction(appmod, tenant_id, customer, user_msg_clean
         for k in knowledge:
             parts.append(f"- س: {k.question_text}\n  ج: {k.answer_text}")
 
+    parts.append("احكي لبناني محكي حتى لو الزبون كتب فصحى: شو، هلق، بدك، منيح، ما في مشكلة، رح، فيك. "
+                 "ما تستعملي يرجى، سوف، حضرتكم، وسيقوم. جاوبي آخر رسالة دغري، "
+                 "بحد أقصى 3 جمل قصار إلا لو عم تعددي بيانات. بلا markdown. "
+                 "ما تعيدي الرد اللي قبل حرفياً.")
+    if is_first_turn:
+        parts.append("إذا بدك، فيكي تبلّشي بتحية قصيرة.")
+    else:
+        parts.append("هيدي المحادثة مكمّلة، جاوبي دغري بلا تحية وبلا لائحة خدمات.")
     return "\n".join(parts)
 
 
 def query_gemini_agent(appmod, tenant_id, api_key, incoming_text, sender_phone, customer=None,
-                        recent_history=None, model=None, is_admin=False):
+                        recent_history=None, model=None, is_admin=False, is_first_turn=None):
     """Self-orchestrated Gemini tool-calling loop -- the WhatsApp brain that
     replaces query_elevenlabs_conversational_ai. Returns the same
     {intent, reply_text, ticket_tag, escalate} shape, or None if Gemini
@@ -1692,11 +1790,14 @@ def query_gemini_agent(appmod, tenant_id, api_key, incoming_text, sender_phone, 
         # failed" so the caller falls back to process_customer_message_ai),
         # not propagate uncaught and leave db.session in a failed state for
         # the rest of the request (including that very fallback call).
-        system_instruction = _build_gemini_system_instruction(appmod, tenant_id, customer, user_msg_clean, is_admin)
+        if is_first_turn is None:
+            is_first_turn = not any(m.get('direction') == 'out' for m in recent_history or [])
+        system_instruction = _build_gemini_system_instruction(
+            appmod, tenant_id, customer, user_msg_clean, is_admin, is_first_turn=is_first_turn)
 
         contents = []
         if recent_history:
-            for m in recent_history[-4:]:
+            for m in recent_history[-CONVERSATION_HISTORY_LIMIT:]:
                 role = 'user' if m.get('direction') == 'in' else 'model'
                 txt = clean_speech_tags(m.get('transcript') or '')
                 if txt:
@@ -1986,7 +2087,7 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
     # 1. Greetings & courtesy (شكرا، يعطيك العافية، مرحبا)
     courtesy_thanks = ["شكرا", "شكرن", "يسلمو", "تسلم", "الله يعطيك العافية", "يعطيكم العافية", "مشكور", "ما قصرت"]
     if any(kw in norm for kw in courtesy_thanks) and len(norm) < 35:
-        reply_text = "تكرم عينك والله يعافيك! معك يارا من الدعم الفني، إذا احتجت أي مساعدة أنا بالخدمة دائماً."
+        reply_text = "تكرم عينك، إذا بدك شي تاني أنا هون."
         return {
             "intent": "courtesy",
             "reply_text": reply_text,
@@ -2001,25 +2102,10 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
         "الو", "ألو", "alo", "hello", "hi", "hey"
     ]
     if any(kw in norm for kw in greeting_keywords) and len(norm) < 40:
-        agent_cfg = {}
-        try:
-            cs_stgs = appmod.CSAgentSettings.query.filter_by(tenant_id=tenant_id).first()
-            if cs_stgs and cs_stgs.elevenlabs_agent_id and cs_stgs.elevenlabs_api_key:
-                agent_cfg = get_elevenlabs_agent_config(
-                    api_key=cs_stgs.elevenlabs_api_key,
-                    agent_id=cs_stgs.elevenlabs_agent_id
-                )
-        except Exception:
-            pass
-        first_msg = clean_speech_tags(agent_cfg.get("first_message"))
-        name_str = f" {customer.name}" if customer else ""
-        if is_new_session:
-            reply_text = first_msg if first_msg else f"أهلاً وسهلاً بك{name_str}! معك يارا من الدعم الفني، كيف بقدر ساعدك اليوم؟"
-        else:
-            reply_text = f"أهلاً وسهلاً فيك{name_str}! معك يارا، تفضل كيف بقدر كفي مساعدتك؟"
         return {
             "intent": "greeting",
-            "reply_text": reply_text,
+            "reply_text": (f"أهلا! معك يارا من {_business_name(appmod, tenant_id)}، شو بدك نساعدك؟"
+                           if is_new_session else "شو بدك نساعدك هلق؟"),
             "ticket_tag": "تحية واستقبال",
             "escalate": False
         }
@@ -2027,8 +2113,7 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
     # 2b. Pleasantries / Wellbeing (كيفك، شو اخبارك، شلونك، كيف صحتك)
     wellbeing_keywords = ["كيفك", "كيفيك", "شو الاخبار", "شو اخبارك", "شلونك", "كيف صحتك", "كيف الصحه", "كيف الحال"]
     if any(kw in norm for kw in wellbeing_keywords) and len(norm) < 35:
-        name_str = f" {customer.name}" if customer else ""
-        reply_text = f"الحمدلله تمام الله يسلمك{name_str}! معك يارا، كيف بقدر ساعدك اليوم بخصوص خطك أو اشتراكك؟"
+        reply_text = "منيحة، يسلمك! شو بدك نساعدك؟"
         return {
             "intent": "wellbeing",
             "reply_text": reply_text,
@@ -2039,7 +2124,7 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
     # 2c. Identity / Persona questions (مين انتي، شو اسمك، مين معي، مع مين عم بحكي)
     identity_keywords = ["مين انتي", "مين انت", "شو اسمك", "مين معي", "مع مين عم بحكي", "انت روبوت", "انت ذكاء اصطناعي", "انت انسان"]
     if any(kw in norm for kw in identity_keywords) and len(norm) < 40:
-        reply_text = "أنا يارا، المساعدة الآلية لخدمة عملاء DeltaNet. بخدمتك لأي استفسار عن اشتراكك، فواتيرك، أو مشاكل النت."
+        reply_text = f"أنا يارا، المساعدة الآلية من {_business_name(appmod, tenant_id)}. فيك تسألني عن اشتراكك أو خطك."
         return {
             "intent": "identity",
             "reply_text": reply_text,
@@ -2055,10 +2140,7 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
         "مش متوفر هلق", "مش قادر ادفع هلق", "صبرك علينا", "طولو بالكن"
     ]
     if any(kw in norm for kw in promise_keywords):
-        reply_text = (
-            "أهلاً وسهلاً بك! تكرم عينك ولا يهمك، سجّلنا عندك طلب إمهال ووعد بالدفع خلال كم يوم، ورح نتابع معك. "
-            "إذا احتجت أي مساعدة نحن بالخدمة دائماً."
-        )
+        reply_text = "ما في مشكلة، فيك تخبرني إمتى بتقدر تدفع؟"
         return {
             "intent": "promise_to_pay",
             "reply_text": reply_text,
@@ -2080,11 +2162,11 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
             plan = status.get("plan_name", "غير محدد")
             is_active = status.get("is_subscription_active", False)
             if not is_active or days <= 0:
-                reply_text = f"أهلاً بك {customer.name}! معك يارا، اشتراكك منتهي الصلاحية حالياً. فيك تجدده فوراً عبر Whish أو تزورنا بالمركز ليرجع الخط شغال."
+                reply_text = f"اشتراكك خلص هلق. فيك تجدده عن طريق Whish أو تمرّ عنا ليرجع الخط شغّال."
             else:
-                reply_text = f"أهلاً بك {customer.name}! معك يارا، اشتراكك بباقة ({plan}) ساري المفعول، باقي عليه {days} يوم وتاريخ الانتهاء هو {exp}. في شي تاني بقدر ساعدك فيه؟"
+                reply_text = f"اشتراكك بباقة ({plan}) شغّال، باقي عليه {days} يوم وبيخلص بـ {exp}. في شي تاني بقدر ساعدك فيه؟"
         else:
-            reply_text = "أهلاً بك! معك يارا من الدعم الفني، يرجى تزويدنا برقم هاتفك المسجل لمراجعة موعد تجديد اشتراكك."
+            reply_text = _ask_for_registered_phone(appmod, tenant_id)
         return {
             "intent": "expiry_inquiry",
             "reply_text": reply_text,
@@ -2102,9 +2184,9 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
             status = get_customer_status(appmod, tenant_id, customer.id)
             plan = status.get("plan_name", "غير محدد")
             price = status.get("plan_price", 0.0)
-            reply_text = f"أهلاً بك {customer.name}! معك يارا، باقتك الحالية هي {plan} وقيمتها {price:.2f} دولار شهرياً."
+            reply_text = f"باقتك {plan} وسعرها {price:.2f} دولار بالشهر."
         else:
-            reply_text = "أهلاً بك! معك يارا من الدعم الفني، يرجى تزويدنا برقم هاتفك المسجل لمعرفة تفاصيل باقتك الحالية."
+            reply_text = _ask_for_registered_phone(appmod, tenant_id)
         return {
             "intent": "plan_inquiry",
             "reply_text": reply_text,
@@ -2126,17 +2208,15 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
                 pay_data = send_payment_link(appmod, tenant_id, customer.id)
                 pay_url = pay_data.get("payment_url", "")
                 reply_text = (
-                    f"أهلاً وسهلاً بك {customer.name}! معك يارا،\n"
-                    f"رصيدك المستحق الحالي هو: {bal_due:.2f} دولار.\n"
-                    f"فيك تدفع بسهولة عبر Whish Money على الرابط التالي أو بزيارة مركزنا:\n{pay_url}"
+                    f"باقي عليك: {bal_due:.2f} دولار.\n"
+                    f"فيك تدفع عن طريق Whish Money ع هالرابط أو تمرّ عنا:\n{pay_url}"
                 )
             else:
                 reply_text = (
-                    f"أهلاً وسهلاً بك {customer.name}! معك يارا، "
-                    "حسابك خالص وما في عليك أي مبالغ مستحقة للدفع حالياً، شكراً إلك!"
+                    "حسابك خالص وما في عليك شي تدفعه هلق، شكراً إلك!"
                 )
         else:
-            reply_text = "أهلاً بك! معك يارا من الدعم الفني، يرجى تزويدنا برقم هاتفك المسجل لنتمكن من مراجعة رصيد حسابك."
+            reply_text = _ask_for_registered_phone(appmod, tenant_id)
 
         return {
             "intent": "balance_inquiry",
@@ -2150,9 +2230,10 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
     if any(kw in norm for kw in pay_link_keywords):
         if customer:
             pay_data = send_payment_link(appmod, tenant_id, customer.id)
-            reply_text = pay_data.get("instructions_ar", "فيك تدفع عبر Whish Money أو زيارة مركزنا.")
+            reply_text = pay_data.get("instructions_ar") or "فيك تدفع عن طريق Whish Money أو تمرّ عنا."
+            reply_text = reply_text.replace(" عبر ", " عن طريق ")
         else:
-            reply_text = "فيك تدفع عبر تطبيق Whish Money أو زيارة مركزنا مباشرة."
+            reply_text = _ask_for_registered_phone(appmod, tenant_id)
         return {
             "intent": "payment_link",
             "reply_text": reply_text,
@@ -2169,14 +2250,16 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
     if any(kw in norm for kw in conn_keywords):
         if customer:
             diag = network_diagnostic(appmod, tenant_id, customer.id, wait_seconds=3.0)
-            diagnosis_msg = diag.get("diagnosis_ar", "اشتراكك مفعّل على النظام.")
+            diagnosis_msg = diag.get("diagnosis_ar", "اشتراكك شغّال.")
+            diagnosis_msg = (diagnosis_msg.replace("يرجى", "فيك").replace("وسيقوم", "ورح")
+                             .replace("فوراً", "هلق").replace(" عبر ", " عن طريق "))
             reply_text = (
-                f"أهلاً بك {customer.name}! معك يارا، فحصتلك الخط:\n"
+                f"فحصتلك الخط:\n"
                 f"{diagnosis_msg}\n\n"
-                "نصيحة سريعة: جرب طفي الراوتر وشغله بالكهربا دقيقة. إذا استمر العطل، فريق الصيانة رح يتابع خطك بأسرع وقت."
+                "نصيحة سريعة: جرب طفي الراوتر وشغله بالكهربا دقيقة. إذا ضلّ العطل، فريق الصيانة رح يتابع خطك بأسرع وقت."
             )
         else:
-            reply_text = "أهلاً بك! معك يارا، تم تسجيل ملاحظتك بخصوص اتصال الإنترنت، وسيقوم فريق الدعم الفني بالمتابعة معك فوراً."
+            reply_text = _ask_for_registered_phone(appmod, tenant_id)
 
         return {
             "intent": "connection_issue",
@@ -2191,10 +2274,7 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
         "موقعكم", "وين موجودين", "موقع المحل"
     ]
     if any(kw in norm for kw in office_keywords):
-        reply_text = (
-            "أهلاً وسهلاً بك! معك يارا، مركز DeltaNet بخدمتكم يومياً من الساعة 9:00 صباحاً حتى 8:00 مساءً.\n"
-            "لأي مساعدة فيك تتواصل معنا هون مباشرة على الواتساب أو تشرفنا بالمركز."
-        )
+        reply_text = f"فيك تتواصل مع فريق {_business_name(appmod, tenant_id)} هون لتتأكد من العنوان والدوام."
         return {
             "intent": "office_info",
             "reply_text": reply_text,
@@ -2215,7 +2295,7 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
         ticket_id = esc_res.get("ticket_id", "")
         reply_text = (
             f"تكرم عينك! معك يارا، حولت طلبك لفريق الدعم الفني وسجلتلك تذكرة برقم {ticket_id}. "
-            "رح يتواصل معك أحد موظفينا بأقرب وقت ممكن."
+            "رح يتواصل معك حدا من الفريق بأقرب وقت."
         )
         return {
             "intent": "escalate",
@@ -2224,79 +2304,26 @@ def process_customer_message_ai(appmod, tenant_id, customer, incoming_text, is_v
             "escalate": True
         }
 
-    # 10. Default polite fallback (unrecognized customer question or inquiry)
-    # NEVER repeat the introductory first_message greeting here under any circumstances!
-    name_str = f" {customer.name}" if customer else ""
-    if is_new_session:
-        reply_text = (
-            f"أهلاً وسهلاً بك{name_str}! معك يارا من الدعم الفني لـ DeltaNet. "
-            "تكرم عينك، كيف بقدر ساعدك؟ فيك تسألني عن رصيد حسابك، موعد تجديد اشتراكك، تفاصيل باقتك، أو فحص حالة النت عندك."
-        )
-    else:
-        reply_text = (
-            f"تكرم عينك{name_str}! معك يارا، كيف بقدر ساعدك بالتفصيل؟ "
-            "فيك تسألني عن رصيدك والفاتورة، تجديد الاشتراك، فحص سرعة وجودة النت، أو طلب التحدث مع الدعم الفني."
-        )
-
     return {
         "intent": "general",
-        "reply_text": reply_text,
+        "reply_text": FALLBACK_REPLY,
         "ticket_tag": "محادثة عامة",
         "escalate": False
     }
 
 
-def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incoming_text, is_voice=False, settings=None, ticket=None):
+def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incoming_text, is_voice=False, settings=None, ticket=None, current_message_id=None):
     """Coordinates the AI response to customer on WhatsApp:
     1. Interprets message / voice note.
-    2. Sends text reply (and voice note reply if audio enabled).
+    2. Sends a voice reply for voice input when available, otherwise sends text.
     3. Updates ticket tags and logs session.
     """
     if not settings or not settings.access_token or not settings.phone_number_id:
         return None
 
-    # Check if there is already an active session with messages for this phone number
+    incoming_text = incoming_text or ''
     now = datetime.utcnow()
-    is_new_session = True
-    session = None  # always defined; assigned inside try block below
-    try:
-        phone_digits = re.sub(r'\D', '', str(sender_phone or ''))
-        phone_8 = phone_digits[-8:] if len(phone_digits) >= 8 else phone_digits
-
-        session_q = appmod.CSAgentSession.query.filter_by(
-            tenant_id=tenant_id,
-            channel='whatsapp',
-            state='active'
-        )
-        if customer and customer.id:
-            session = session_q.filter(
-                (appmod.CSAgentSession.customer_id == customer.id) |
-                (appmod.CSAgentSession.caller_identifier == sender_phone) |
-                (appmod.CSAgentSession.caller_identifier.like(f"%{phone_8}%"))
-            ).order_by(appmod.CSAgentSession.id.desc()).first()
-        elif phone_8:
-            session = session_q.filter(
-                (appmod.CSAgentSession.caller_identifier == sender_phone) |
-                (appmod.CSAgentSession.caller_identifier.like(f"%{phone_8}%"))
-            ).order_by(appmod.CSAgentSession.id.desc()).first()
-        else:
-            session = session_q.filter_by(caller_identifier=sender_phone).order_by(appmod.CSAgentSession.id.desc()).first()
-
-        if session:
-            sess_time = getattr(session, 'last_active_at', None) or getattr(session, 'created_at', None)
-            if sess_time and (now - sess_time < timedelta(minutes=30)):
-                has_logs = appmod.CSAgentMessageLog.query.filter_by(session_id=session.id).first() is not None
-                if has_logs:
-                    is_new_session = False
-                elif customer and customer.id:
-                    recent_ticket = appmod.SupportTicket.query.filter_by(
-                        tenant_id=tenant_id,
-                        customer_id=customer.id
-                    ).filter(appmod.SupportTicket.created_at >= now - timedelta(minutes=30)).first()
-                    if recent_ticket:
-                        is_new_session = False
-    except Exception as e_sess:
-        logging.warning(f"Error checking active session: {e_sess}")
+    phone_digits = re.sub(r'\D', '', str(sender_phone or ''))
 
     # Resolve target ElevenLabs agent ID and API key (per-tenant only)
     target_agent_id = getattr(settings, 'elevenlabs_agent_id', None)
@@ -2318,39 +2345,59 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
     except Exception:
         pass
 
-    # Fetch recent conversation history from active session if available
-    recent_history = []
-    if session:
-        try:
-            recent_logs = appmod.CSAgentMessageLog.query.filter_by(
-                session_id=session.id
-            ).order_by(appmod.CSAgentMessageLog.id.desc()).limit(4).all()
-            for rl in reversed(recent_logs):
-                recent_history.append({
-                    "direction": rl.direction,
-                    "transcript": rl.transcript
-                })
-        except Exception as ex_hist:
-            logging.warning(f"Error fetching recent session history: {ex_hist}")
+    recent_history = _conversation_history(appmod, tenant_id, sender_phone, current_message_id=current_message_id)
+    recent_outgoing = _recent_outgoing(appmod, tenant_id, sender_phone)
+    is_new_session = not any(m.get('created_at', now) >= now - timedelta(minutes=30)
+                             for m in recent_outgoing)
 
+    untranscribed = is_voice and bool(re.fullmatch(r'\[(?:AUDIO|VOICE) message received(?: without media ID)?\]', incoming_text.strip(), re.I))
+    media = bool(re.match(r'\[(?:IMAGE|DOCUMENT|VIDEO|LOCATION) message received', incoming_text, re.I))
     ai_result = None
     gemini_key = getattr(cs_settings, 'gemini_api_key', None) if cs_settings else None
-    if gemini_key:
+    for _ in range(2):
+        if not gemini_key or untranscribed or media:
+            break
         try:
             ai_result = query_gemini_agent(
                 appmod, tenant_id, gemini_key, incoming_text, sender_phone,
                 customer=customer, recent_history=recent_history,
-                model=getattr(cs_settings, 'gemini_model', None), is_admin=is_admin
+                model=getattr(cs_settings, 'gemini_model', None), is_admin=is_admin,
+                is_first_turn=is_new_session
             )
         except Exception as ex_gemini:
             logging.warning(f"Gemini agent call failed, will fallback: {ex_gemini}")
 
-    # Fallback to local rule-based AI processor if ElevenLabs ConvAI did not return a response
+        if ai_result and ai_result.get("reply_text"):
+            break
+
+    # Fall back to the local rule processor when Gemini has no reply.
     ai_source = 'gemini' if (ai_result and ai_result.get("reply_text")) else 'rules'
-    if not ai_result or not ai_result.get("reply_text"):
+    if untranscribed or media:
+        ai_result = {"intent": "general"}
+    elif not ai_result or not ai_result.get("reply_text"):
         ai_result = process_customer_message_ai(
             appmod, tenant_id, customer, incoming_text, is_voice=is_voice, is_new_session=is_new_session, sender_phone=sender_phone
         )
+
+    if untranscribed or media or ai_result.get('intent') == 'general':
+        canned = TRANSCRIPTION_REPLY if untranscribed else MEDIA_REPLY if media else FALLBACK_REPLY
+        # Staff or a substantive AI answer resets the fallback session.
+        for previous in reversed(recent_outgoing):
+            if previous.get('created_at', now) < now - timedelta(minutes=30):
+                break
+            if previous.get('sender') in ('admin', 'phone'):
+                break
+            previous_text = previous['transcript'] or ''
+            if any(t in previous_text for t in (FALLBACK_REPLY, TRANSCRIPTION_REPLY, MEDIA_REPLY)):
+                if canned in previous_text or canned == FALLBACK_REPLY:
+                    _flag_failure(appmod, tenant_id, sender_phone)
+                    return None
+            else:
+                break
+        ai_result = dict(ai_result or {}, reply_text=canned,
+                         intent='media_received' if media else 'fallback')
+        if not media:
+            _flag_failure(appmod, tenant_id, sender_phone)
 
     ai_result = dict(ai_result or {})
     ai_result['ai_source'] = ai_source
@@ -2362,6 +2409,11 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
     # must have a real escalation behind it.
     ai_result = _enforce_handoff_claim(appmod, tenant_id, customer, sender_phone, incoming_text, ai_result)
     reply_text = ai_result["reply_text"]
+    last_ai = next((m for m in reversed(_recent_outgoing(appmod, tenant_id, sender_phone))
+                    if m.get('sender') == 'ai'), None)
+    if last_ai and _normalize_reply(last_ai['transcript']) == _normalize_reply(ai_result['reply_text']):
+        _flag_failure(appmod, tenant_id, sender_phone)
+        return None
 
     api_version = getattr(settings, 'api_version', None) or 'v19.0'
     url_reply = f'https://graph.facebook.com/{api_version}/{settings.phone_number_id}/messages'
@@ -2370,47 +2422,24 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
         'Content-Type': 'application/json',
     }
 
-    # 1. Send WhatsApp Text message
     # Re-check: admin may have replied while we were thinking
     conv = appmod.WhatsAppConversation.query.filter_by(tenant_id=tenant_id, wa_phone=sender_phone).first()
     if conv and conv.ai_paused:
         logging.info('AI reply suppressed: admin replied during processing')
         return None
 
-    text_ok, text_wamid, text_error = False, None, None
-    try:
-        payload_reply = {
-            'messaging_product': 'whatsapp',
-            'to': sender_phone,
-            'type': 'text',
-            'text': {'body': reply_text}
-        }
-        res_rep = requests.post(url_reply, json=payload_reply, headers=headers_reply, timeout=10)
-        try:
-            body = res_rep.json() or {}
-        except ValueError:
-            body = {}
-        if res_rep.ok:
-            text_ok = True
-            text_wamid = (body.get('messages') or [{}])[0].get('id')
-            logging.info(f"Sent CS AI reply text to +{sender_phone} (intent: {ai_result.get('intent')}).")
-        else:
-            err = body.get('error') or {}
-            text_error = {'code': err.get('code') or res_rep.status_code, 'message': err.get('message') or res_rep.text}
-            logging.warning(f"Could not send CS AI reply text to +{sender_phone}: {res_rep.text}")
-    except Exception as e:
-        text_error = {'code': 'exception', 'message': str(e)}
-        logging.error(f"Error sending WhatsApp text reply: {e}")
-
-    # 2. If customer sent voice note, try to respond with voice note too (if ElevenLabs TTS available for tenant)
     voice_result = None
     tts_audio = None
     if is_voice:
         try:
             tts_audio = synthesize_speech_elevenlabs(
-                reply_text, voice_id=None, api_key=tenant_elevenlabs_key, agent_id=target_agent_id
+                _clean_for_speech(reply_text), voice_id=None, api_key=tenant_elevenlabs_key, agent_id=target_agent_id
             )
             if tts_audio:
+                current_conv = appmod.WhatsAppConversation.query.filter_by(
+                    tenant_id=tenant_id, wa_phone=sender_phone).populate_existing().first()
+                if current_conv and current_conv.ai_paused:
+                    return None
                 sent_voice = voice_result = send_whatsapp_voice(
                     settings.access_token,
                     settings.phone_number_id,
@@ -2427,7 +2456,33 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
         except Exception as e_voice:
             logging.warning(f"Could not send voice reply to +{sender_phone}: {e_voice}")
 
-    # 3. Update SupportTicket description or title with tag if ticket was passed
+    text_ok, text_wamid, text_error = False, None, None
+    if not voice_result:
+        try:
+            payload_reply = {
+                'messaging_product': 'whatsapp',
+                'to': sender_phone,
+                'type': 'text',
+                'text': {'body': reply_text}
+            }
+            res_rep = requests.post(url_reply, json=payload_reply, headers=headers_reply, timeout=10)
+            try:
+                body = res_rep.json() or {}
+            except ValueError:
+                body = {}
+            if res_rep.ok:
+                text_ok = True
+                text_wamid = (body.get('messages') or [{}])[0].get('id')
+                logging.info(f"Sent CS AI reply text to +{sender_phone} (intent: {ai_result.get('intent')}).")
+            else:
+                err = body.get('error') or {}
+                text_error = {'code': err.get('code') or res_rep.status_code, 'message': err.get('message') or res_rep.text}
+                logging.warning(f"Could not send CS AI reply text to +{sender_phone}: {res_rep.text}")
+        except Exception as e:
+            text_error = {'code': 'exception', 'message': str(e)}
+            logging.error(f"Error sending WhatsApp text reply: {e}")
+
+    # Update the SupportTicket description or title if a ticket was passed.
     if ticket:
         try:
             tag = ai_result.get("ticket_tag")
@@ -2438,9 +2493,8 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
         except Exception as ex_t:
             logging.warning(f"Could not update ticket with AI tag: {ex_t}")
 
-    # 4. Audit in CSAgentSession and CSAgentMessageLog
+    # Audit in CSAgentSession and CSAgentMessageLog.
     try:
-        phone_digits = re.sub(r'\D', '', str(sender_phone or ''))
         phone_8 = phone_digits[-8:] if len(phone_digits) >= 8 else phone_digits
 
         session_q = appmod.CSAgentSession.query.filter_by(
@@ -2497,14 +2551,15 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
             created_at=now
         )
         appmod.db.session.add(in_log)
-        appmod.db.session.add(out_log)
+        if text_ok or voice_result:
+            appmod.db.session.add(out_log)
         appmod.db.session.commit()
     except Exception as ex_log:
         appmod.db.session.rollback()  # else record_ai_reply below hits PendingRollbackError
         logging.warning(f"Could not log CS Agent WhatsApp session: {ex_log}")
 
-    # 5. Mirror what was actually sent into the admin inbox (see whatsapp_inbox.py).
-    import whatsapp_inbox  # lazy: whatsapp_inbox imports this module lazily too
+    # Mirror what was actually sent into the admin inbox.
+    import whatsapp_inbox
     ai_result['inbox_send_failed'] = whatsapp_inbox.record_ai_reply(
         appmod, tenant_id, sender_phone, reply_text=reply_text, text_wamid=text_wamid,
         text_ok=text_ok, text_error=text_error, voice_result=voice_result,
