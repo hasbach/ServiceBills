@@ -71,3 +71,10 @@ def test_totals_visible_to_collector_and_cashier(client):
         client.post("/api/users", headers=hdr, json={"username": f"t3_{role}", "password": "pw", "role": role})
         body = client.get("/api/payments", headers=_login(client, f"t3_{role}")).get_json()
         assert body["totals"]["uncollected"]["amount"] == 30, role
+        if role == "collector":
+            assert body["totals"]["collected"]["amount"] == 0
+            assert body["totals"]["paid"]["count"] == 0
+            assert body["totals"]["unpaid"]["amount"] == 30
+        else:
+            assert body["totals"]["collected"]["amount"] == 65
+            assert body["totals"]["paid"]["amount"] == 90

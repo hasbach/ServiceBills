@@ -7683,6 +7683,27 @@ def add_payment():
         traceback.print_exc()
         return jsonify({'error': str(e)}), 400
 
+
+def _is_scoped_collector():
+    """Field collectors see their own outstanding cash; office roles keep full access."""
+    roles = _jwt_roles()
+    return 'collector' in roles and not any(r in roles for r in ('admin', 'finance', 'cashier'))
+
+
+@app.route('/api/payments/collectors', methods=['GET'])
+@jwt_required()
+@subscription_desk_required()
+def get_payment_collectors():
+    users = tenant_query(User).order_by(User.username).all()
+    return jsonify([
+        {'id': user.id, 'username': user.username,
+         'full_name': getattr(user, 'full_name', None) or user.username}
+        for user in users
+        if {'collector', 'cashier'}.intersection(
+            r.strip().lower() for r in (user.role or '').split(','))
+    ])
+
+
 @app.route('/api/payments', methods=['GET'])
 @jwt_required()
 def get_payments():
@@ -7695,7 +7716,7 @@ def get_payments():
     paid_date_start = request.args.get('paid_date_start')
     paid_date_end = request.args.get('paid_date_end')
     search_query = request.args.get('search_query')
-    collected_by = request.args.get('collected_by', type=int)
+    collected_by = request.args.get('collected_by', '')
     collected_date = request.args.get('collected_date')
 
     query = tenant_query(Payment).join(Customer)
@@ -7703,20 +7724,36 @@ def get_payments():
 
     if customer_id:
         query = query.filter(Payment.customer_id == customer_id)
-    if status:
-        query = query.filter(Payment.paid == (status == 'paid'))
-    if start_date:
-        query = query.filter(Payment.date >= datetime.strptime(start_date, '%Y-%m-%d'))
-    if end_date:
-        query = query.filter(Payment.date <= datetime.strptime(end_date, '%Y-%m-%d'))
-    if paid_date_start:
-        query = query.filter(Payment.paid_at >= datetime.strptime(paid_date_start, '%Y-%m-%d'))
-    if paid_date_end:
-        query = query.filter(Payment.paid_at <= datetime.strptime(paid_date_end, '%Y-%m-%d').replace(hour=23, minute=59, second=59))
-    if collected_by:
-        query = query.filter(Payment.collected_by_id == collected_by)
-    if collected_date:
-        query = query.filter(func.date(Payment.collected_at) == datetime.strptime(collected_date, '%Y-%m-%d').date())
+    if _is_scoped_collector():
+        user = _current_user()
+        if not user:
+            return jsonify(msg="User not found"), 404
+        query = query.filter(
+            Payment.paid.is_(False), Payment.is_refund.is_(False),
+            db.or_(Payment.collected.is_(False),
+                   db.and_(Payment.collected.is_(True), Payment.collected_by_id == user.id)))
+    else:
+        if status:
+            query = query.filter(Payment.paid == (status == 'paid'))
+        if start_date:
+            query = query.filter(Payment.date >= datetime.strptime(start_date, '%Y-%m-%d'))
+        if end_date:
+            query = query.filter(Payment.date <= datetime.strptime(end_date, '%Y-%m-%d'))
+        if paid_date_start:
+            query = query.filter(Payment.paid_at >= datetime.strptime(paid_date_start, '%Y-%m-%d'))
+        if paid_date_end:
+            query = query.filter(Payment.paid_at <= datetime.strptime(paid_date_end, '%Y-%m-%d').replace(hour=23, minute=59, second=59))
+        try:
+            collector_id = int(collected_by)
+        except ValueError:
+            collector_id = None
+        if collected_by == 'all' or collector_id is not None:
+            query = query.filter(Payment.collected.is_(True), Payment.paid.is_(False),
+                                 Payment.is_refund.is_(False))
+            if collector_id is not None:
+                query = query.filter(Payment.collected_by_id == collector_id)
+        if collected_date:
+            query = query.filter(func.date(Payment.collected_at) == datetime.strptime(collected_date, '%Y-%m-%d').date())
     if search_query:
         # 🔥 Add search filter (case-insensitive)
         query = query.filter(Customer.name.ilike(f"%{search_query}%"))
@@ -12384,6 +12421,10 @@ def whatsapp_webhook():
                                 cs_agent_active = True
 
                         ai_will_run = bool(cs_agent_active and _ai_cs_on and getattr(settings, 'auto_reply_enabled', True))
+                        if ai_will_run and msg_type not in (
+                            'text', 'audio', 'voice', 'image', 'video', 'document', 'location', 'interactive', 'button'
+                        ):
+                            continue
                         ai_paused = False
                         if inbox_conv is not None:
                             try:
@@ -12428,11 +12469,12 @@ def whatsapp_webhook():
                                 _text = msg_text
                                 _is_voice = bool(msg_type in ['audio', 'voice'])
                                 _settings_id = settings.id
+                                _inbox_message_id = inbox_msg.id if inbox_msg is not None else None
 
                                 def _run_ai_reply(
                                     appmod=_appmod, tenant_id=_tenant_id, sender=_sender,
                                     customer_id=_customer_id, text=_text, is_voice=_is_voice,
-                                    settings_id=_settings_id
+                                    settings_id=_settings_id, inbox_message_id=_inbox_message_id
                                 ):
                                     try:
                                         stgs = appmod.db.session.get(appmod.WhatsAppSettings, settings_id)
@@ -12441,7 +12483,8 @@ def whatsapp_webhook():
                                         result = cs_agent_tools.handle_whatsapp_cs_ai_reply(
                                             appmod=appmod, tenant_id=tenant_id, sender_phone=sender,
                                             customer=cust, incoming_text=text, is_voice=is_voice,
-                                            settings=stgs, ticket=None)
+                                            settings=stgs, ticket=None,
+                                            current_message_id=inbox_message_id)
                                     except Exception:
                                         logging.exception("CS AI reply crashed")
                                         appmod.db.session.rollback()
