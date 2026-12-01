@@ -446,28 +446,32 @@ def _store_ai_voice(tenant_id, voice_audio):
 
 def record_ai_reply(appmod, tenant_id, wa_phone, *, reply_text, text_wamid, text_ok, text_error, voice_result,
                     voice_audio=None):
-    """Record what the AI actually sent. Returns True when the text send failed
-    (the conversation is then flagged send_failed). voice_audio is the TTS mp3
-    that was sent as the voice reply, stored for playback. Commits; never raises."""
+    """Record what the AI sent and flag send_failed if neither send succeeded.
+
+    Returns True on send failure. Stores the TTS audio for playback and the
+    reply text as its transcript. Commits and handles recording errors.
+    """
+    voice_only = bool(voice_result and not text_ok)
     try:
         conv = upsert_conversation(appmod, tenant_id, wa_phone)
-        record_outbound(appmod, conv, sender='ai', msg_type='text', text=reply_text,
-                        wa_message_id=text_wamid if text_ok else None,
-                        status='sent' if text_ok else 'failed',
-                        error_code=(text_error or {}).get('code'), error_message=(text_error or {}).get('message'))
+        if not voice_only:
+            record_outbound(appmod, conv, sender='ai', msg_type='text', text=reply_text,
+                            wa_message_id=text_wamid if text_ok else None,
+                            status='sent' if text_ok else 'failed',
+                            error_code=(text_error or {}).get('code'), error_message=(text_error or {}).get('message'))
         if voice_result:
             media_key = _store_ai_voice(tenant_id, voice_audio)
             record_outbound(appmod, conv, sender='ai', msg_type='audio', transcript=reply_text,
                             wa_message_id=voice_result if isinstance(voice_result, str) else None,
                             media_key=media_key, media_mime='audio/mpeg' if media_key else None)
-        if not text_ok:
+        if not text_ok and not voice_only:
             flag_attention(conv, 'send_failed')
         appmod.db.session.commit()
-        return not text_ok
+        return not (text_ok or voice_only)
     except Exception:
         appmod.db.session.rollback()
         logging.exception("whatsapp_inbox: could not record AI reply")
-        return not text_ok
+        return not (text_ok or voice_only)
 
 
 def after_ai_reply(appmod, tenant_id, wa_phone, result):

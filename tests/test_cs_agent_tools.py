@@ -331,7 +331,7 @@ def test_process_customer_message_ai_promise_to_pay(app, client):
         res = cs_agent_tools.process_customer_message_ai(appmod, tenant.id, cust, user_msg)
         assert res["intent"] == "promise_to_pay"
         assert "طول بالك" in user_msg
-        assert "تكرم عينك" in res["reply_text"]
+        assert res["reply_text"] == "ما في مشكلة، فيك تخبرني إمتى بتقدر تدفع؟"
         assert "وعد بالدفع" in res["ticket_tag"]
 
 
@@ -444,9 +444,6 @@ def test_elevenlabs_agent_config_sync(app, monkeypatch):
 def test_process_customer_message_ai_greeting_uses_yara(app, client):
     """Greetings return concise Yara persona instead of long rigid menus."""
     import cs_agent_tools
-    # Reset cache to test fallback greeting
-    cs_agent_tools._CACHED_AGENT_CONFIG = {}
-    cs_agent_tools._CACHED_AGENT_CONFIG_TIME = 0
 
     headers = auth_headers(client, "admin_test_yara", "pw123")
     with app.app_context():
@@ -455,15 +452,19 @@ def test_process_customer_message_ai_greeting_uses_yara(app, client):
         cust = appmod.db.session.get(appmod.Customer, cust_id)
 
         # 1. Greeting message (مرحبا)
-        res = cs_agent_tools.process_customer_message_ai(appmod, tenant.id, cust, "مرحبا يعطيكم العافية")
-        assert res["intent"] in ["greeting", "courtesy"]
+        res = cs_agent_tools.process_customer_message_ai(appmod, tenant.id, cust, "مرحبا")
+        assert res["intent"] == "greeting"
         assert "يارا" in res["reply_text"]
         assert "•" not in res["reply_text"]  # No long bulleted menu
+
+        courtesy = cs_agent_tools.process_customer_message_ai(appmod, tenant.id, cust, "مرحبا يعطيكم العافية")
+        assert courtesy["intent"] == "courtesy"
+        assert courtesy["reply_text"] == "تكرم عينك، إذا بدك شي تاني أنا هون."
 
         # 2. General unknown query fallback
         res_fb = cs_agent_tools.process_customer_message_ai(appmod, tenant.id, cust, "عندي استفسار عن موضوع تاني خالص")
         assert res_fb["intent"] == "general"
-        assert "يارا" in res_fb["reply_text"]
+        assert res_fb["reply_text"] == "ثواني، رح خلّي حدا من الفريق يرجعلك."
         assert "•" not in res_fb["reply_text"]  # Concise friendly message
 
         # 3. Ongoing session greeting does not repeat initial first_message
@@ -471,7 +472,7 @@ def test_process_customer_message_ai_greeting_uses_yara(app, client):
             appmod, tenant.id, cust, "مرحبا", is_new_session=False
         )
         assert res_ongoing["intent"] == "greeting"
-        assert "كفي مساعدتك" in res_ongoing["reply_text"] or "تفضل" in res_ongoing["reply_text"]
+        assert res_ongoing["reply_text"] == "شو بدك نساعدك هلق؟"
 
 
 def test_whatsapp_ai_reply_no_unwanted_tickets(app, client, monkeypatch):
