@@ -6603,6 +6603,36 @@ def _check_network_link_conflict(exclude_customer_id, network_device_id, pppoe_u
     return None
 
 
+def _customer_to_dict(c, upstream_names):
+    return {
+        'id': c.id,
+        'name': c.name,
+        'phone': c.phone,
+        'address': c.address,
+        'subscription_plan_id': c.subscription_plan_id,
+        'subscription_start_date': c.subscription_start_date.strftime('%Y-%m-%d'),
+        'subscription_expiry_date': c.subscription_expiry_date.strftime('%Y-%m-%d') if c.subscription_expiry_date else None,
+        'is_subscription_active': c.is_subscription_active,
+        'balance': float(c.balance) if c.balance else 0.0,
+        'discount': float(c.discount) if c.discount else 0.0,
+        'cost_override': float(c.cost_override) if c.cost_override is not None else None,
+        'reseller_id': c.reseller_id,
+        'upstream_provider_id': c.upstream_provider_id,
+        'upstream_provider_name': upstream_names.get(c.upstream_provider_id),
+        'upstream_username': c.upstream_username,
+        'upstream_actual_expiry': c.upstream_actual_expiry.strftime('%Y-%m-%d') if c.upstream_actual_expiry else None,
+        'upstream_last_status': c.upstream_last_status,
+        'upstream_last_synced_at': c.upstream_last_synced_at.strftime('%Y-%m-%d %H:%M:%S') if c.upstream_last_synced_at else None,
+        'upstream_drift': _compute_upstream_drift(c),
+        'network_device_id': c.network_device_id,
+        'pppoe_username': c.pppoe_username,
+        'onu_mac_address': c.onu_mac_address,
+        'cpe_mac_address': c.cpe_mac_address,
+        'notes': c.notes,
+        'subscription_plan': c.subscription_plan.to_dict() if c.subscription_plan else None
+    }
+
+
 @app.route('/api/customers', methods=['GET'])
 @jwt_required()
 def get_customers():
@@ -6669,36 +6699,7 @@ def get_customers():
         upstream_names = {p.id: p.name for p in tenant_query(UpstreamProvider).filter(
             UpstreamProvider.id.in_(upstream_ids)).all()} if upstream_ids else {}
 
-        customers_with_plans = []
-        for c in pagination.items:
-            customer_dict = {
-                'id': c.id,
-                'name': c.name,
-                'phone': c.phone,
-                'address': c.address,
-                'subscription_plan_id': c.subscription_plan_id,
-                'subscription_start_date': c.subscription_start_date.strftime('%Y-%m-%d'),
-                'subscription_expiry_date': c.subscription_expiry_date.strftime('%Y-%m-%d') if c.subscription_expiry_date else None,
-                'is_subscription_active': c.is_subscription_active,
-                'balance': float(c.balance) if c.balance else 0.0,
-                'discount': float(c.discount) if c.discount else 0.0,
-                'cost_override': float(c.cost_override) if c.cost_override is not None else None,
-                'reseller_id': c.reseller_id,
-                'upstream_provider_id': c.upstream_provider_id,
-                'upstream_provider_name': upstream_names.get(c.upstream_provider_id),
-                'upstream_username': c.upstream_username,
-                'upstream_actual_expiry': c.upstream_actual_expiry.strftime('%Y-%m-%d') if c.upstream_actual_expiry else None,
-                'upstream_last_status': c.upstream_last_status,
-                'upstream_last_synced_at': c.upstream_last_synced_at.strftime('%Y-%m-%d %H:%M:%S') if c.upstream_last_synced_at else None,
-                'upstream_drift': _compute_upstream_drift(c),
-                'network_device_id': c.network_device_id,
-                'pppoe_username': c.pppoe_username,
-                'onu_mac_address': c.onu_mac_address,
-                'cpe_mac_address': c.cpe_mac_address,
-                'notes': c.notes,
-                'subscription_plan': c.subscription_plan.to_dict() if c.subscription_plan else None
-            }
-            customers_with_plans.append(customer_dict)
+        customers_with_plans = [_customer_to_dict(c, upstream_names) for c in pagination.items]
         
         return jsonify({
             'customers': customers_with_plans,
@@ -6709,6 +6710,24 @@ def get_customers():
     except Exception as e:
         return jsonify({'error': str(e)}), 400
     
+
+@app.route('/api/customers/<int:customer_id>', methods=['GET'])
+@jwt_required()
+def get_customer_detail(customer_id):
+    c = tenant_query(Customer).filter(Customer.id == customer_id).first()
+    if c is None:
+        return jsonify({'error': 'Customer not found'}), 404
+
+    upstream_names = {}
+    if c.upstream_provider_id:
+        provider = tenant_query(UpstreamProvider).filter(
+            UpstreamProvider.id == c.upstream_provider_id).first()
+        if provider is not None:
+            upstream_names[provider.id] = provider.name
+
+    return jsonify(_customer_to_dict(c, upstream_names))
+
+
 from datetime import datetime, timezone
 
 def _check_cpe_mac_available(mac, customer_id=None):
