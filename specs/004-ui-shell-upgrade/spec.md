@@ -48,7 +48,7 @@ The user switches between Light, Dark and "Match system" from the top bar; the c
 
 ### User Story 4 - Dashboard that says something (Priority: P2)
 
-The dashboard shows tiles with a small label, a large number, an icon and a one-line explanation (e.g. "Active customers — 241 of 277"). Clicking a customer tile opens the Subscriptions list already filtered (e.g. active / cancelled). Money tiles (revenue, expenses, outstanding) use tabular figures. The date range is chosen with quick period chips (This month, Last month, 3M, 6M, 12M, Custom) instead of only two date fields. The plan breakdown is shown as a chart plus list.
+The dashboard shows tiles with a small label, a large number, an icon and a one-line explanation (e.g. "Active customers — 241 of 277"). Clicking a customer tile opens the Subscriptions list already filtered (e.g. active / cancelled). Money tiles (revenue, expenses, outstanding) use tabular figures. The date range is chosen with period chips: All time, This year, This month (default), Custom. The plan breakdown is shown as a chart plus list.
 
 **Acceptance Scenarios**:
 1. **Given** the dashboard, **When** the "Active" tile is clicked, **Then** Subscriptions opens filtered to active customers.
