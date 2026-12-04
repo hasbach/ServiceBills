@@ -1,15 +1,18 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
-    Button, AppBar, Toolbar, Typography, Box, CircularProgress,
-    Snackbar, Alert, IconButton, Drawer, List, ListItem, ListItemButton,
-    ListItemIcon, ListItemText, Divider, alpha, useTheme, useMediaQuery, Chip,
-    ThemeProvider, CssBaseline, Fab, Zoom, useScrollTrigger, Badge
+    Typography, Box, CircularProgress, Snackbar, Alert, Drawer, ListItemButton,
+    ListItemIcon, ListItemText, useTheme, useMediaQuery,
+    ThemeProvider, CssBaseline, Fab, Zoom, useScrollTrigger
 } from '@mui/material';
 import { BrowserRouter, useLocation } from 'react-router-dom';
-import theme from './theme';
+import { buildTheme } from './theme';
+import { UiPrefsProvider, useUiPrefs } from './context/UiPrefsContext';
+import { NavigationContext } from './context/NavigationContext';
+import AppSidebar, { AppNavList, SidebarBrand } from './components/shell/AppSidebar';
+import AppTopBar from './components/shell/AppTopBar';
+import CommandPalette from './components/shell/CommandPalette';
+import CustomerDetailView from './components/customer/CustomerDetailView';
 import {
-    Menu as MenuIcon,
-    Close as CloseIcon,
     Dashboard as DashboardIcon,
     People as PeopleIcon,
     Payment as PaymentIcon,
@@ -21,7 +24,6 @@ import {
     Subscriptions as PlansIcon,
     Settings as SettingsIcon,
     Logout as LogoutIcon,
-    ChevronRight as ChevronRightIcon,
     Campaign as MessageIcon,
     KeyboardArrowUp as KeyboardArrowUpIcon,
     CloudQueue as UpstreamProviderIcon,
@@ -66,40 +68,38 @@ import ErrorBoundary from './components/ErrorBoundary.js';
 
 // ── Navigation config ────────────────────────────────────────────────────────
 const NAV_ITEMS = [
-    { key: 'dashboard',          label: 'Dashboard',          icon: <DashboardIcon />,      group: 'main',      allowedRoles: ['admin', 'finance'] },
+    { key: 'dashboard',          label: 'Dashboard',          icon: <DashboardIcon />,      group: 'main', section: 'overview',      allowedRoles: ['admin', 'finance'] },
     // 'employee'/'collector' get a read-only view here (status only, no
     // balance/actions) -- enforced inside SubscriptionsView.js, not by this
     // nav entry. A combined role like "employee,collector" stays read-only
     // too, since that check only grants the full view for admin/finance.
-    { key: 'subscriptions',      label: 'Subscriptions',      icon: <PeopleIcon />,          group: 'main',      allowedRoles: ['admin', 'finance', 'cashier', 'employee', 'collector'] },
-    { key: 'finance',            label: 'Finance',            icon: <ExpenseIcon />,         group: 'main',      allowedRoles: ['admin', 'finance'] },
+    { key: 'subscriptions',      label: 'Subscriptions',      icon: <PeopleIcon />,          group: 'main', section: 'customers',      allowedRoles: ['admin', 'finance', 'cashier', 'employee', 'collector'] },
+    { key: 'finance',            label: 'Finance',            icon: <ExpenseIcon />,         group: 'main', section: 'accounting',      allowedRoles: ['admin', 'finance'] },
     // Concept A/B (see docs/superpowers/specs/2026-08-12-network-enforcement-design.md):
     // only one of these is ever relevant, gated by BusinessSettings.network_mode, not roles.
-    { key: 'upstream-providers',  label: 'Upstream Providers',  icon: <UpstreamProviderIcon />, group: 'main',    allowedRoles: ['admin', 'finance'], module: 'upstream_sync', visibleWhen: (bs) => bs?.network_mode === 'upstream_bridge' },
-    { key: 'network-devices',    label: 'Network Devices',    icon: <NetworkDeviceIcon />,    group: 'main',    allowedRoles: ['admin', 'finance'], module: 'network' },
+    { key: 'upstream-providers',  label: 'Upstream Providers',  icon: <UpstreamProviderIcon />, group: 'main', section: 'network',    allowedRoles: ['admin', 'finance'], module: 'upstream_sync', visibleWhen: (bs) => bs?.network_mode === 'upstream_bridge' },
+    { key: 'network-devices',    label: 'Network Devices',    icon: <NetworkDeviceIcon />,    group: 'main', section: 'network',    allowedRoles: ['admin', 'finance'], module: 'network' },
     // 'employee'/'collector' get the tree read-only: they need to see which
     // ONU a customer sits behind and whether it's down. The write action on
     // the page (Match Labels) is hidden from them in NetworkTreeView.js and
     // refused by admin_or_finance_required() on the endpoints behind it.
-    { key: 'network-tree',       label: 'Network Tree',       icon: <NetworkTreeIcon />,      group: 'main',    allowedRoles: ['admin', 'finance', 'cashier', 'employee', 'collector'], module: 'network' },
+    { key: 'network-tree',       label: 'Network Tree',       icon: <NetworkTreeIcon />,      group: 'main', section: 'network',    allowedRoles: ['admin', 'finance', 'cashier', 'employee', 'collector'], module: 'network' },
     // Same roles as network-tree above: the map's read endpoints are also
     // network_view_required() (admin/finance/employee/collector), and writes
     // are admin_or_finance_required() -- enforced inside NetworkMapView.js
     // (canEdit) and the backend itself, not by this nav entry.
-    { key: 'network-map',        label: 'Network Map',        icon: <NetworkMapIcon />,       group: 'main',    allowedRoles: ['admin', 'finance', 'cashier', 'employee', 'collector'], module: 'network' },
-    { key: 'payments',           label: 'Payments',           icon: <PaymentIcon />,         group: 'main',      allowedRoles: ['admin', 'finance', 'cashier', 'collector'] },
-    { key: 'receipts',           label: 'Receipts',           icon: <ReceiptIcon />,         group: 'main',      allowedRoles: ['admin', 'finance'] },
-    { key: 'reports',            label: 'Reports',            icon: <ReportIcon />,          group: 'analytics', allowedRoles: ['admin'] },
-    { key: 'enhanced-reports',   label: 'Enhanced Reports',   icon: <EnhancedReportIcon />,  group: 'analytics', allowedRoles: ['admin'] },
-    { key: 'service',            label: 'Service Management', icon: <ServiceIcon />,         group: 'manage',    allowedRoles: ['admin', 'employee', 'technician'] },
-    { key: 'subscription-plans', label: 'Subscription Plans', icon: <PlansIcon />,           group: 'manage',    allowedRoles: ['admin', 'finance'] },
-    { key: 'messaging',          label: 'Messaging',          icon: <MessageIcon />,         group: 'manage',    allowedRoles: ['admin'], module: 'whatsapp' },
-    { key: 'settings',           label: 'Settings',           icon: <SettingsIcon />,        group: 'manage',    allowedRoles: ['admin'] },
-    { key: 'cs-agent-voice',     label: 'AI Voice Agent',     icon: <SmartToyIcon />,        group: 'manage',    allowedRoles: ['admin'], module: 'ai_cs' },
-    { key: 'billing',            label: 'Billing & Plan',     icon: <PaymentIcon />,         group: 'manage',    allowedRoles: ['admin'], saasOnly: true },
+    { key: 'network-map',        label: 'Network Map',        icon: <NetworkMapIcon />,       group: 'main', section: 'network',    allowedRoles: ['admin', 'finance', 'cashier', 'employee', 'collector'], module: 'network' },
+    { key: 'payments',           label: 'Payments',           icon: <PaymentIcon />,         group: 'main', section: 'accounting',      allowedRoles: ['admin', 'finance', 'cashier', 'collector'] },
+    { key: 'receipts',           label: 'Receipts',           icon: <ReceiptIcon />,         group: 'main', section: 'accounting',      allowedRoles: ['admin', 'finance'] },
+    { key: 'reports',            label: 'Reports',            icon: <ReportIcon />,          group: 'analytics', section: 'overview', allowedRoles: ['admin'] },
+    { key: 'enhanced-reports',   label: 'Enhanced Reports',   icon: <EnhancedReportIcon />,  group: 'analytics', section: 'overview', allowedRoles: ['admin'] },
+    { key: 'service',            label: 'Service Management', icon: <ServiceIcon />,         group: 'manage', section: 'customers',    allowedRoles: ['admin', 'employee', 'technician'] },
+    { key: 'subscription-plans', label: 'Subscription Plans', icon: <PlansIcon />,           group: 'manage', section: 'customers',    allowedRoles: ['admin', 'finance'] },
+    { key: 'messaging',          label: 'Messaging',          icon: <MessageIcon />,         group: 'manage', section: 'messaging',    allowedRoles: ['admin'], module: 'whatsapp' },
+    { key: 'settings',           label: 'Settings',           icon: <SettingsIcon />,        group: 'manage', section: 'system',    allowedRoles: ['admin'] },
+    { key: 'cs-agent-voice',     label: 'AI Voice Agent',     icon: <SmartToyIcon />,        group: 'manage', section: 'messaging',    allowedRoles: ['admin'], module: 'ai_cs' },
+    { key: 'billing',            label: 'Billing & Plan',     icon: <PaymentIcon />,         group: 'manage', section: 'system',    allowedRoles: ['admin'], saasOnly: true },
 ];
-
-const GROUP_LABELS = { main: 'Main', analytics: 'Analytics', manage: 'Management' };
 
 // The app-wide default logo (frontend/public/serviceBillsLogo.png) is a static
 // frontend asset, not something the API serves — resolve it relative to this
@@ -135,7 +135,7 @@ const MainApp = ({
     customerExpiryDay, setCustomerExpiryDay
 }) => {
     const { user, logout, modules, hasModule, isOnprem, systemInfo } = useAppContext();
-    const [settingsTab, setSettingsTab] = useState(null);
+    const [settingsTab, setSettingsTab] = useState(() => new URLSearchParams(window.location.search).get('tab'));
     const theme = useTheme();
     const isMobile = useMediaQuery(theme.breakpoints.down('md'));
     const userRoles = (user?.role || '').split(',').map(r => r.trim());
@@ -147,35 +147,32 @@ const MainApp = ({
     const scrollTrigger = useScrollTrigger({ target: window, disableHysteresis: true, threshold: 300 });
     const scrollToTop = () => window.scrollTo({ top: 0, behavior: 'smooth' });
 
-    const getDefaultView = () => {
-        if (window.location.pathname.startsWith('/billing')) return 'billing';
-        const urlParams = new URLSearchParams(window.location.search);
-        const viewParam = urlParams.get('view');
-        if (viewParam) return resolveView(viewParam, urlParams.get('tab')).view;
-
-        if (hasRole('admin') || hasRole('finance')) return 'dashboard';
-        if (hasRole('employee') || hasRole('technician')) return 'service';
-        if (hasRole('cashier')) return 'subscriptions';
-        if (hasRole('collector')) return 'payments';
-        return 'dashboard';
+    const defaultView = hasRole('admin') || hasRole('finance') ? 'dashboard'
+        : hasRole('employee') || hasRole('technician') ? 'service'
+        : hasRole('cashier') ? 'subscriptions'
+        : hasRole('collector') ? 'payments' : 'dashboard';
+    const getLocationView = (location) => {
+        const params = new URLSearchParams(location.search);
+        return params.get('view') || (location.pathname.startsWith('/billing') ? 'billing' : defaultView);
     };
-    const [currentView, setCurrentViewRaw] = useState(getDefaultView());
+    const [currentView, setCurrentViewRaw] = useState(() => resolveView(getLocationView(window.location)).view);
     const [financeTab, setFinanceTab] = useState(() => {
-        const p = new URLSearchParams(window.location.search);
-        const v = p.get('view');
-        return v ? resolveView(v, p.get('tab')).tab : null;
+        const params = new URLSearchParams(window.location.search);
+        return resolveView(getLocationView(window.location), params.get('tab')).tab;
     });
     // Accepts legacy keys (resellers|suppliers|employees|expenses|cash-flow) too.
-    const setCurrentView = (key, tab) => {
-        const r = resolveView(key, tab);
-        if (r.view === 'finance') setFinanceTab(r.tab);
-        setCurrentViewRaw(r.view);
-    };
+    const setCurrentView = useCallback((key, tab) => {
+        const route = resolveView(key, tab);
+        if (route.view === 'finance') setFinanceTab(route.tab);
+        if (route.view === 'settings') setSettingsTab(route.tab);
+        setCurrentViewRaw(route.view);
+    }, []);
     const [drawerOpen, setDrawerOpen] = useState(false);
-
+    const [searchOpen, setSearchOpen] = useState(false);
+    const [customerId, setCustomerId] = useState(() => new URLSearchParams(window.location.search).get('id'));
     const [inboxOpenId, setInboxOpenId] = useState(() => {
-        const v = new URLSearchParams(window.location.search).get('inbox');
-        return v ? Number(v) : null;
+        const value = new URLSearchParams(window.location.search).get('inbox');
+        return value ? Number(value) : null;
     });
     const [inboxAttention, setInboxAttention] = useState(0);
 
@@ -190,24 +187,56 @@ const MainApp = ({
         return () => { cancelled = true; clearInterval(i); };
     }, [modules]); // eslint-disable-line react-hooks/exhaustive-deps
 
+    const restoreRoute = useCallback((location) => {
+        const params = new URLSearchParams(location.search);
+        const view = params.get('view') || (location.pathname.startsWith('/billing') ? 'billing' : defaultView);
+        setCurrentView(view, params.get('tab'));
+        setCustomerId(params.get('id'));
+        setInboxOpenId(params.get('inbox') ? Number(params.get('inbox')) : null);
+    }, [defaultView, setCurrentView]);
+
+    useEffect(() => {
+        const onPopState = () => restoreRoute(window.location);
+        window.addEventListener('popstate', onPopState);
+        return () => window.removeEventListener('popstate', onPopState);
+    }, [restoreRoute]);
+
     useEffect(() => {
         if (!('serviceWorker' in navigator)) return undefined;
         const onMessage = (event) => {
             if (event.data?.type !== 'open-url') return;
             const url = new URL(event.data.url, window.location.origin);
-            const view = url.searchParams.get('view');
-            if (view) setCurrentView(view, url.searchParams.get('tab'));
-            if (event.data.conversationId) setInboxOpenId(Number(event.data.conversationId));
+            if (event.data.conversationId) url.searchParams.set('inbox', event.data.conversationId);
+            restoreRoute(url);
             window.history.replaceState(null, '', url.pathname + url.search);
         };
         navigator.serviceWorker.addEventListener('message', onMessage);
         return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+    }, [restoreRoute]);
+
+    useEffect(() => {
+        const onKeyDown = (event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+                event.preventDefault();
+                setSearchOpen(true);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
     }, []);
 
-    const navigate = (key) => {
-        setCurrentView(key);
+    const navigate = useCallback((view, params = {}) => {
+        setCurrentView(view, params.tab);
+        setCustomerId(params.id == null ? null : String(params.id));
+        setInboxOpenId(params.inbox ? Number(params.inbox) : null);
         setDrawerOpen(false);
-    };
+        window.history.pushState(null, '', '?' + new URLSearchParams({ view, ...params }));
+    }, [setCurrentView]);
+
+    const navigation = useMemo(() => ({
+        currentView, navigate, openCustomer: id => navigate('customer', { id }),
+    }), [currentView, navigate]);
+    const canSearchCustomers = ['admin', 'finance', 'cashier', 'collector', 'employee'].some(hasRole);
 
     const navItems = filterNavItems(NAV_ITEMS, { hasRole, businessSettings, hasModule, isOnprem });
 
@@ -218,131 +247,18 @@ const MainApp = ({
         if (modules === null) return;
         const gated = NAV_ITEMS.find(n => n.key === currentView && n.module);
         if (gated && !hasModule(gated.module)) {
-            setCurrentView(
-                (hasRole('admin') || hasRole('finance')) ? 'dashboard'
-                : (hasRole('employee') || hasRole('technician')) ? 'service'
-                : hasRole('cashier') ? 'subscriptions'
-                : hasRole('collector') ? 'payments' : 'dashboard'
-            );
+            setCurrentView(defaultView);
+            window.history.replaceState(null, '', '?' + new URLSearchParams({ view: defaultView }));
         }
-    }, [modules, currentView]); // eslint-disable-line react-hooks/exhaustive-deps
-    const currentLabel = navItems.find(n => n.key === currentView)?.label || 'Dashboard';
+    }, [modules, currentView, defaultView, hasModule, setCurrentView]);
+
+    const activeNavView = currentView === 'customer' ? 'subscriptions' : currentView;
+    const currentItem = NAV_ITEMS.find(item => item.key === activeNavView);
+    const currentLabel = currentView === 'customer' ? 'Customer' : currentItem?.label || 'Dashboard';
 
     // Per-tenant branding: resolve the logo (custom upload or app default) to an absolute URL.
     const logoSrc = resolveLogoUrl(businessSettings?.logo_url) || DEFAULT_LOGO_PATH;
     const brandName = businessSettings?.business_name || 'servicesBills';
-
-    // ── Desktop horizontal nav ────────────────────────────────────────────────
-    const DesktopNav = () => (
-        <Box sx={{ display: { xs: 'none', md: 'flex' }, gap: 0.5, px: 1, py: 1, flexWrap: 'wrap', justifyContent: 'center', bgcolor: 'background.paper', borderBottom: `1px solid ${alpha(theme.palette.divider, 0.1)}`, boxShadow: '0 2px 8px rgba(0,0,0,0.06)' }}>
-            {navItems.map(item => (
-                <Button key={item.key}
-                    variant={currentView === item.key ? 'contained' : 'text'}
-                    startIcon={React.cloneElement(item.icon, { sx: { fontSize: '1rem' } })}
-                    onClick={() => navigate(item.key)}
-                    size="small"
-                    sx={{
-                        borderRadius: '10px', textTransform: 'none', fontWeight: 600, fontSize: '0.82rem', px: 1.5, py: 0.8,
-                        color: currentView === item.key ? 'primary.contrastText' : 'text.secondary',
-                        bgcolor: currentView === item.key ? 'primary.main' : 'transparent',
-                        '&:hover': { bgcolor: currentView === item.key ? 'primary.dark' : alpha(theme.palette.primary.main, 0.06) },
-                        minWidth: 'auto',
-                    }}
-                >
-                    {item.key === 'messaging' && inboxAttention > 0
-                        ? <Badge color="error" badgeContent={inboxAttention} sx={{ '& .MuiBadge-badge': { right: -10 } }}>{item.label}</Badge>
-                        : item.label}
-                </Button>
-            ))}
-            <Button onClick={logout} startIcon={<LogoutIcon sx={{ fontSize: '1rem' }} />} size="small"
-                sx={{ borderRadius: '10px', textTransform: 'none', fontWeight: 600, fontSize: '0.82rem', px: 1.5, py: 0.8, color: 'error.main', ml: 0.5, '&:hover': { bgcolor: alpha(theme.palette.error.main, 0.06) } }}>
-                Logout
-            </Button>
-        </Box>
-    );
-
-    // ── Mobile drawer ─────────────────────────────────────────────────────────
-    const MobileDrawer = () => {
-        const groups = [...new Set(navItems.map(n => n.group))];
-        return (
-            <Drawer
-                open={drawerOpen}
-                onClose={() => setDrawerOpen(false)}
-                PaperProps={{
-                    sx: {
-                        width: DRAWER_WIDTH,
-                        background: 'linear-gradient(180deg, #1a1f3a 0%, #0f1429 100%)',
-                        color: 'white',
-                        borderRight: 'none',
-                    }
-                }}
-            >
-                {/* Drawer Header */}
-                <Box sx={{ px: 2.5, py: 2.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255,255,255,0.08)' }}>
-                    <Box>
-                        <Typography variant="h6" sx={{ fontWeight: 800, color: 'white', lineHeight: 1.2 }}>
-                            {brandName}
-                        </Typography>
-                        <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.5)' }}>
-                            {user?.username} · {user?.role}
-                        </Typography>
-                    </Box>
-                    <IconButton onClick={() => setDrawerOpen(false)} sx={{ color: 'rgba(255,255,255,0.6)', '&:hover': { color: 'white', bgcolor: 'rgba(255,255,255,0.08)' } }}>
-                        <CloseIcon />
-                    </IconButton>
-                </Box>
-
-                {/* Nav Groups */}
-                <Box sx={{ flex: 1, overflowY: 'auto', py: 1 }}>
-                    {groups.map((group, gi) => (
-                        <Box key={group}>
-                            {gi > 0 && <Divider sx={{ borderColor: 'rgba(255,255,255,0.06)', mx: 2, my: 0.5 }} />}
-                            <Typography variant="overline" sx={{ px: 2.5, pt: 1.5, pb: 0.5, display: 'block', color: 'rgba(255,255,255,0.35)', fontSize: '0.65rem', fontWeight: 700, letterSpacing: '0.1em' }}>
-                                {GROUP_LABELS[group]}
-                            </Typography>
-                            <List dense disablePadding>
-                                {navItems.filter(n => n.group === group).map(item => {
-                                    const active = currentView === item.key;
-                                    return (
-                                        <ListItem key={item.key} disablePadding sx={{ px: 1.5, mb: 0.25 }}>
-                                            <ListItemButton
-                                                onClick={() => navigate(item.key)}
-                                                sx={{
-                                                    borderRadius: '12px', py: 1.2, px: 1.5,
-                                                    bgcolor: active ? alpha(theme.palette.primary.main, 0.85) : 'transparent',
-                                                    '&:hover': { bgcolor: active ? alpha(theme.palette.primary.main, 0.9) : 'rgba(255,255,255,0.06)' },
-                                                    transition: 'all 0.2s ease',
-                                                }}
-                                            >
-                                                <ListItemIcon sx={{ minWidth: 36, color: active ? 'white' : 'rgba(255,255,255,0.5)' }}>
-                                                    {React.cloneElement(item.icon, { fontSize: 'small' })}
-                                                </ListItemIcon>
-                                                <ListItemText
-                                                    primary={item.key === 'messaging' && inboxAttention > 0 ? `${item.label} (${inboxAttention})` : item.label}
-                                                    primaryTypographyProps={{ fontSize: '0.88rem', fontWeight: active ? 700 : 500, color: active ? 'white' : 'rgba(255,255,255,0.75)' }}
-                                                />
-                                                {active && <ChevronRightIcon sx={{ fontSize: 18, color: 'rgba(255,255,255,0.7)' }} />}
-                                            </ListItemButton>
-                                        </ListItem>
-                                    );
-                                })}
-                            </List>
-                        </Box>
-                    ))}
-                </Box>
-
-                {/* Drawer Footer — Logout */}
-                <Box sx={{ px: 2, py: 2, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-                    <ListItemButton onClick={logout} sx={{ borderRadius: '12px', py: 1.2, px: 1.5, '&:hover': { bgcolor: alpha(theme.palette.error.main, 0.15) } }}>
-                        <ListItemIcon sx={{ minWidth: 36, color: theme.palette.error.light }}>
-                            <LogoutIcon fontSize="small" />
-                        </ListItemIcon>
-                        <ListItemText primary="Logout" primaryTypographyProps={{ fontSize: '0.88rem', fontWeight: 600, color: theme.palette.error.light }} />
-                    </ListItemButton>
-                </Box>
-            </Drawer>
-        );
-    };
 
     // ── renderView ────────────────────────────────────────────────────────────
     const renderView = () => {
@@ -351,7 +267,15 @@ const MainApp = ({
         const gatedView = NAV_ITEMS.find(n => n.key === currentView && n.module);
         if (gatedView && !hasModule(gatedView.module)) return null;
         switch (currentView) {
-            case 'dashboard': return <DashboardView />;
+            case 'customer': return canSearchCustomers
+                ? <CustomerDetailView key={customerId} customerId={customerId} businessSettings={businessSettings} setSnackbar={setSnackbar} refetchCustomers={refetchCustomers} />
+                : <Typography>Access Denied</Typography>;
+            case 'dashboard': return <DashboardView onShowCustomers={(status) => {
+                setCustomerStatus(status);
+                setSearchQuery('');
+                setCurrentPage(1);
+                navigate('subscriptions');
+            }} />;
             case 'finance': return <FinanceView key={financeTab || 'default'} initialTab={financeTab} />;
             case 'upstream-providers': return <UpstreamProviderManagementView />;
             case 'network-devices': return <NetworkDeviceManagementView />;
@@ -365,7 +289,7 @@ const MainApp = ({
             case 'enhanced-reports': return <EnhancedReportsView />;
             case 'subscription-plans': return <SubscriptionPlansView subscriptionPlans={subscriptionPlans} refetchSubscriptionPlans={refetchSubscriptionPlans} setSnackbar={setSnackbar} />;
             case 'messaging': return hasRole('admin') ? <MessagingView openConversationId={inboxOpenId} /> : <Typography>Access Denied</Typography>;
-            case 'settings': return hasRole('admin') ? <SettingsView initialTab={settingsTab} businessSettings={businessSettings} setBusinessSettings={setBusinessSettings} setSnackbar={setSnackbar} /> : <Typography>Access Denied</Typography>;
+            case 'settings': return hasRole('admin') ? <SettingsView key={settingsTab || 'default'} initialTab={settingsTab} businessSettings={businessSettings} setBusinessSettings={setBusinessSettings} setSnackbar={setSnackbar} /> : <Typography>Access Denied</Typography>;
             case 'cs-agent-voice': return hasRole('admin') ? <CSAgentVoiceTest /> : <Typography>Access Denied</Typography>;
             case 'billing': return hasRole('admin') ? <BillingView /> : <Typography>Access Denied</Typography>;
             default:
@@ -374,79 +298,57 @@ const MainApp = ({
         }
     };
 
+    const navProps = { items: navItems, currentView: activeNavView, onNavigate: navigate, inboxAttention };
     return (
-        <Box sx={{ minHeight: '100vh', bgcolor: 'background.default', overflowX: 'hidden' }}>
-            {/* ── AppBar ── */}
-            <AppBar position="sticky" elevation={0} sx={{ bgcolor: 'white', borderBottom: `1px solid ${alpha(theme.palette.divider, 0.1)}`, color: 'text.primary', zIndex: theme.zIndex.drawer + 1 }}>
-                <Toolbar sx={{ minHeight: { xs: 56, sm: 64 } }}>
-                    {/* Hamburger — mobile only */}
-                    {isMobile && (
-                        <IconButton edge="start" onClick={() => setDrawerOpen(true)} sx={{ mr: 1.5, color: 'text.primary', bgcolor: alpha(theme.palette.primary.main, 0.06), borderRadius: '10px', '&:hover': { bgcolor: alpha(theme.palette.primary.main, 0.12) } }}>
-                            <MenuIcon />
-                        </IconButton>
-                    )}
+        <NavigationContext.Provider value={navigation}>
+            <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default' }}>
+                {!isMobile && <AppSidebar {...navProps} logoSrc={logoSrc} brandName={brandName} />}
+                {isMobile && (
+                    <Drawer open={drawerOpen} onClose={() => setDrawerOpen(false)}
+                        PaperProps={{ sx: { width: DRAWER_WIDTH, maxWidth: '100vw' } }}>
+                        <SidebarBrand logoSrc={logoSrc} brandName={brandName} onClose={() => setDrawerOpen(false)} />
+                        <AppNavList {...navProps} />
+                        <Box sx={{ p: 1, borderTop: 1, borderColor: 'divider' }}>
+                            <ListItemButton onClick={logout} sx={{ color: 'error.main', borderRadius: 1 }}>
+                                <ListItemIcon sx={{ color: 'inherit', minWidth: 36 }}>
+                                    <LogoutIcon fontSize="small" />
+                                </ListItemIcon>
+                                <ListItemText primary="Logout" />
+                            </ListItemButton>
+                        </Box>
+                    </Drawer>
+                )}
 
-                    {/* Per-tenant logo + name (falls back to the servicesBills brand) */}
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexGrow: 1, minWidth: 0 }}>
-                        {logoSrc && (
-                            <Box component="img" src={logoSrc} alt=""
-                                 sx={{ height: 32, width: 32, borderRadius: '8px', objectFit: 'cover' }} />
-                        )}
-                        <Typography variant="h6" noWrap sx={{ fontWeight: 800, color: 'primary.main', fontSize: { xs: '1rem', sm: '1.15rem' } }}>
-                            {brandName}
-                        </Typography>
+                <Box sx={{ flex: 1, minWidth: 0 }}>
+                    <AppTopBar title={currentLabel} icon={currentItem?.icon}
+                        onOpenSearch={() => setSearchOpen(true)} onMenuClick={() => setDrawerOpen(true)}
+                        isMobile={isMobile} user={user} onLogout={logout} />
+                    {isOnprem && <LicenseBanner onEnterLicense={() => navigate('settings', { tab: 'license' })} />}
+                    <Box component="main" sx={{ px: { xs: 1, sm: 2, md: 3 }, py: { xs: 1.5, sm: 2, md: 3 } }}>
+                        {renderView()}
                     </Box>
-
-                    {/* Current view badge — mobile */}
-                    {isMobile && (
-                        <Chip label={currentLabel} size="small" sx={{ bgcolor: alpha(theme.palette.primary.main, 0.1), color: 'primary.main', fontWeight: 700, fontSize: '0.75rem', mr: 1 }} />
-                    )}
-
-                    {/* User info — desktop */}
-                    {user && !isMobile && (
-                        <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
-                            {user.username} · <strong>{user.role}</strong>
+                    {isOnprem && systemInfo?.app_version && (
+                        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', textAlign: 'center', pb: 2 }}>
+                            ServiceBills v{systemInfo.app_version}
                         </Typography>
                     )}
-                </Toolbar>
-            </AppBar>
+                </Box>
 
-            {isOnprem && (
-                <LicenseBanner onEnterLicense={() => { setSettingsTab('license'); navigate('settings'); }} />
-            )}
+                <CommandPalette open={searchOpen} onClose={() => setSearchOpen(false)}
+                    navItems={navItems} canSearchCustomers={canSearchCustomers}
+                    onSelectCustomer={navigation.openCustomer} onSelectPage={navigate} />
 
-            {/* ── Desktop Nav ── */}
-            {!isMobile && <DesktopNav />}
-
-            {/* ── Mobile Drawer ── */}
-            {isMobile && <MobileDrawer />}
-
-            {/* ── Page Content ── */}
-            <Box sx={{ px: { xs: 1, sm: 2, md: 3 }, py: { xs: 1.5, sm: 2, md: 3 } }}>
-                {renderView()}
+                {isMobile && (
+                    <Zoom in={scrollTrigger}>
+                        <Fab size="small" color="primary" aria-label="Scroll back to top"
+                            onClick={scrollToTop}
+                            sx={{ position: 'fixed', bottom: 24, right: 16, zIndex: theme.zIndex.tooltip }}>
+                            <KeyboardArrowUpIcon />
+                        </Fab>
+                    </Zoom>
+                )}
             </Box>
-
-            {isOnprem && systemInfo?.app_version && (
-                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', textAlign: 'center', pb: 2 }}>
-                    ServiceBills v{systemInfo.app_version}
-                </Typography>
-            )}
-
-            {/* ── Back to Top (mobile) ── */}
-            {isMobile && (
-                <Zoom in={scrollTrigger}>
-                    <Fab
-                        size="small"
-                        color="primary"
-                        aria-label="Scroll back to top"
-                        onClick={scrollToTop}
-                        sx={{ position: 'fixed', bottom: 24, right: 16, zIndex: theme.zIndex.tooltip }}
-                    >
-                        <KeyboardArrowUpIcon />
-                    </Fab>
-                </Zoom>
-            )}
-        </Box>
+        </NavigationContext.Provider>
     );
 };
 
@@ -674,6 +576,12 @@ const AppContent = () => {
 
 // The final App component wraps everything in the context provider
 function App() {
+    return <UiPrefsProvider><ThemedApp /></UiPrefsProvider>;
+}
+
+function ThemedApp() {
+    const { resolvedMode } = useUiPrefs();
+    const theme = useMemo(() => buildTheme(resolvedMode), [resolvedMode]);
     return (
         <ThemeProvider theme={theme}>
             <CssBaseline />
