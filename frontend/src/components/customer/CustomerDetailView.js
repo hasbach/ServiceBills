@@ -154,11 +154,13 @@ function CustomerDetails({ customerId, setSnackbar, refetchCustomers }) {
         return (
             <Stack spacing={2} role="status" aria-label="Loading customer">
                 <Skeleton width={240} height={48} />
-                <Grid container spacing={2}>
-                    {['Expires in', 'Plan', 'Balance', 'Last payment'].map(label => (
-                        <Grid item xs={6} md={3} key={label}><KpiTile label={label} loading /></Grid>
-                    ))}
-                </Grid>
+                <Box>
+                    <Grid container spacing={2}>
+                        {['Expires in', 'Plan', 'Balance', 'Last payment'].map(label => (
+                            <Grid item xs={6} md={3} key={label}><KpiTile label={label} loading /></Grid>
+                        ))}
+                    </Grid>
+                </Box>
                 <Skeleton variant="rounded" height={160} />
             </Stack>
         );
@@ -228,61 +230,70 @@ function CustomerDetails({ customerId, setSnackbar, refetchCustomers }) {
                 </Stack>
             )}
 
-            <Grid container spacing={2}>
-                <Grid item xs={6} md={3}>
-                    <KpiTile label="Expires in" value={expiry ? <DaysLeftBadge expiryDate={expiry} /> : '—'} caption={expiry} />
+            <Box>
+                <Grid container spacing={2}>
+                    <Grid item xs={6} md={3}>
+                        <KpiTile label="Expires in" value={expiry ? <DaysLeftBadge expiryDate={expiry} /> : '—'} caption={expiry} />
+                    </Grid>
+                    <Grid item xs={6} md={3}>
+                        <KpiTile label="Plan" value={plan ? <PlanTag name={plan.name} /> : '—'}
+                            caption={plan?.price != null ? `${money(plan.price, plan.currency)} / ${plan.billing_cycle || 'cycle'}` : null} />
+                    </Grid>
+                    {/* Balances are desk-only, same as the Subscriptions list. */}
+                    {canServeAtDesk && (
+                        <Grid item xs={6} md={3}>
+                            <KpiTile label="Balance" tone={balance < 0 ? 'error' : 'success'}
+                                value={balance ? (
+                                    <Box component="span" sx={{ color: balance < 0 ? 'error.main' : 'success.main' }}>
+                                        {money(Math.abs(balance))} {balance < 0 ? 'owed' : 'credit'}
+                                    </Box>
+                                ) : 'Settled'} />
+                        </Grid>
+                    )}
+                    <Grid item xs={6} md={3}>
+                        <KpiTile label="Last payment" loading={billsLoading}
+                            value={lastPaid && !billsError ? money(lastPaid.amount, lastPaid.currency) : '—'}
+                            caption={lastPaid && !billsError ? dateLabel(lastPaid.paid_at) : null} />
+                    </Grid>
                 </Grid>
-                <Grid item xs={6} md={3}>
-                    <KpiTile label="Plan" value={plan ? <PlanTag name={plan.name} /> : '—'}
-                        caption={plan?.price != null ? `${money(plan.price, plan.currency)} / ${plan.billing_cycle || 'cycle'}` : null} />
-                </Grid>
-                <Grid item xs={6} md={3}>
-                    <KpiTile label="Balance" tone={balance < 0 ? 'error' : 'success'}
-                        value={balance ? (
-                            <Box component="span" sx={{ color: balance < 0 ? 'error.main' : 'success.main' }}>
-                                {money(Math.abs(balance))} {balance < 0 ? 'owed' : 'credit'}
-                            </Box>
-                        ) : 'Settled'} />
-                </Grid>
-                <Grid item xs={6} md={3}>
-                    <KpiTile label="Last payment" loading={billsLoading}
-                        value={lastPaid && !billsError ? money(lastPaid.amount, lastPaid.currency) : '—'}
-                        caption={lastPaid && !billsError ? dateLabel(lastPaid.paid_at) : null} />
-                </Grid>
-            </Grid>
+            </Box>
 
-            <Grid container spacing={2}>
-                <Grid item xs={12} md={8}>
-                    <Stack spacing={2}>
-                        <BillsCard bills={bills} loading={billsLoading} error={billsError} />
-                        <Card>
-                            <CardContent>
-                                <Typography variant="h6" component="h2">Balance log</Typography>
-                                <BalanceLogTable key={version} increaseIsGood load={() => apiService.getCustomerBalanceLog(customerId)} />
-                            </CardContent>
-                        </Card>
-                    </Stack>
+            <Box>
+                <Grid container spacing={2}>
+                    <Grid item xs={12} md={8}>
+                        <Stack spacing={2}>
+                            <BillsCard bills={bills} loading={billsLoading} error={billsError} />
+                            {canServeAtDesk && (
+                                <Card>
+                                    <CardContent>
+                                        <Typography variant="h6" component="h2">Balance log</Typography>
+                                        <BalanceLogTable key={version} increaseIsGood load={() => apiService.getCustomerBalanceLog(customerId)} />
+                                    </CardContent>
+                                </Card>
+                            )}
+                        </Stack>
+                    </Grid>
+                    <Grid item xs={12} md={4}>
+                        <Stack spacing={2}>
+                            <Card>
+                                <CardContent>
+                                    <Typography variant="h6" component="h2">Profile</Typography>
+                                    <DetailRows rows={profileRows} />
+                                </CardContent>
+                            </Card>
+                            {(upstream || network) ? (
+                                <CustomerNetworkCard customer={customer} upstream={Boolean(upstream)} notify={notify}
+                                    onSync={({ upstream_last_status, upstream_actual_expiry, upstream_last_synced_at }) => {
+                                        setCustomer(previous => ({
+                                            ...previous, upstream_last_status, upstream_actual_expiry, upstream_last_synced_at,
+                                        }));
+                                        notify('Upstream status synced.');
+                                    }} />
+                            ) : null}
+                        </Stack>
+                    </Grid>
                 </Grid>
-                <Grid item xs={12} md={4}>
-                    <Stack spacing={2}>
-                        <Card>
-                            <CardContent>
-                                <Typography variant="h6" component="h2">Profile</Typography>
-                                <DetailRows rows={profileRows} />
-                            </CardContent>
-                        </Card>
-                        {(upstream || network) ? (
-                            <CustomerNetworkCard customer={customer} upstream={Boolean(upstream)} notify={notify}
-                                onSync={({ upstream_last_status, upstream_actual_expiry, upstream_last_synced_at }) => {
-                                    setCustomer(previous => ({
-                                        ...previous, upstream_last_status, upstream_actual_expiry, upstream_last_synced_at,
-                                    }));
-                                    notify('Upstream status synced.');
-                                }} />
-                        ) : null}
-                    </Stack>
-                </Grid>
-            </Grid>
+            </Box>
 
             {canManageSubscriptions && (
                 <ReceivePaymentDialog open={receiveOpen} onClose={() => setReceiveOpen(false)}

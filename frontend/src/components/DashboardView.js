@@ -360,7 +360,7 @@ const DashboardView = ({ onShowCustomers }) => {
                 <Grid item xs={12} sm={6} md={3}>
                     <KpiTile
                         label="Outstanding balance"
-                        value={<TabularValue>{metrics ? formatMoney(metrics.outstandingBalance) : '—'}</TabularValue>}
+                        value={<TabularValue>{metrics ? formatMoney(Math.abs(Number(metrics.outstandingBalance) || 0)) : '—'}</TabularValue>}
                         caption="owed by customers"
                         icon={<AccountBalanceWalletOutlinedIcon fontSize="small" />}
                         tone="error"

@@ -49,10 +49,14 @@ test('shows the not-found state and returns to Subscriptions on a 404', async ()
     expect(navigate).toHaveBeenCalledWith('subscriptions');
 });
 
-test('hides Renew from a collector-only user', async () => {
+test('hides Renew and balances from a collector-only user', async () => {
     useAppContext.mockReturnValue({ user: { role: 'collector' }, hasModule: () => false });
     renderCustomer();
     await screen.findByRole('heading', { name: 'Rami Khoury' });
     expect(screen.queryByRole('button', { name: 'Renew' })).toBeNull();
-    await screen.findByText('No balance changes logged yet.', { exact: false });
+    await screen.findByRole('heading', { name: 'Bills' });
+    // Balances are desk-only (admin/finance/cashier), as in the Subscriptions list.
+    expect(screen.queryByRole('heading', { name: 'Balance log' })).toBeNull();
+    expect(screen.queryByText('Balance')).toBeNull();
+    expect(apiService.getCustomerBalanceLog).not.toHaveBeenCalled();
 });
