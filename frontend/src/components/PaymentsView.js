@@ -353,8 +353,8 @@ const PaymentCardItem = React.memo(({
                         '& .payment-actions': { opacity: 1, transform: 'translateX(0)' }
                     },
                     borderRadius: '16px',
-                    background: 'linear-gradient(135deg, #ffffff 0%, #f8fafc 100%)',
-                    border: `1px solid ${alpha(theme.palette.divider, 0.08)}`,
+                    bgcolor: 'background.paper',
+                    border: `1px solid ${theme.palette.divider}`,
                     mb: 2
                 }}
             >
@@ -1579,142 +1579,102 @@ const handlePrint = () => {
     );
 
     return (
-        <Box sx={{ p: 3, background: 'linear-gradient(135deg, #f6f9fc 0%, #ffffff 100%)', minHeight: '100vh' }}>
+        <Box sx={{ p: { xs: 2, sm: 3 } }}>
             {/* Header Section */}
             <Paper
                 elevation={0}
                 sx={{
-                    p: { xs: 2, sm: 3, md: 4 },
-                    mb: 4,
-                    borderRadius: '24px',
-                    background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-                    color: 'white',
-                    position: 'relative',
-                    overflow: 'hidden'
+                    p: { xs: 2, sm: 3 },
+                    mb: 3,
+                    borderRadius: '16px',
+                    bgcolor: 'background.paper',
+                    border: `1px solid ${theme.palette.divider}`
                 }}
             >
-                <Box
-                    sx={{
-                        position: 'absolute',
-                        top: -50,
-                        right: -50,
-                        width: 200,
-                        height: 200,
-                        borderRadius: '50%',
-                        background: alpha('#ffffff', 0.1),
-                        filter: 'blur(1px)'
-                    }}
-                />
-                <Box sx={{ position: 'relative', zIndex: 1 }}>
-                    <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, justifyContent: 'space-between', alignItems: { xs: 'flex-start', sm: 'flex-start' }, gap: { xs: 2, sm: 0 }, mb: 3 }}>
+                <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, justifyContent: 'space-between', alignItems: { xs: 'stretch', sm: 'center' }, gap: 2 }}>
+                    <Box>
+                        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+                            Payments Management
+                        </Typography>
+                        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
+                            Track and manage customer payments efficiently
+                        </Typography>
+                    </Box>
+                    <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 1.5, flexWrap: 'wrap', width: { xs: '100%', sm: 'auto' } }}>
+                        {canReviewCredit && creditReviewCount > 0 && (
+                            <Button variant="contained" color="warning" onClick={() => setCreditReviewOpen(true)}
+                                sx={{ width: { xs: '100%', sm: 'auto' } }}>
+                                Credit check ({creditReviewCount})
+                            </Button>
+                        )}
+                        <Button
+                            variant="outlined"
+                            startIcon={<ScheduleSendIcon />}
+                            onClick={() => setShowGenerateModal(true)}
+                            sx={{ width: { xs: '100%', sm: 'auto' } }}
+                        >
+                            Generate Future Payments
+                        </Button>
+                        <Button
+                            variant="contained"
+                            startIcon={<AddIcon />}
+                            onClick={() => setShowAddPaymentForm(true)}
+                            sx={{ width: { xs: '100%', sm: 'auto' } }}
+                        >
+                            Add New Payment
+                        </Button>
+                    </Box>
+                </Box>
+
+                <Divider sx={{ my: 2 }} />
+
+                {/* Statistics */}
+                <Box sx={{ display: 'flex', gap: { xs: 2, sm: 3 }, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                        <PaymentIcon sx={{ fontSize: 20, color: 'text.secondary' }} />
                         <Box>
-                            <Typography variant="h4" sx={{ fontWeight: 700, mb: 1, fontSize: { xs: '1.3rem', sm: '1.75rem', md: '2.125rem' } }}>
-                                Payments Management
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                                Total Payments
                             </Typography>
-                            <Typography variant="body1" sx={{ opacity: 0.9, fontSize: { xs: '0.85rem', sm: '1rem' } }}>
-                                Track and manage customer payments efficiently
+                            <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                                {payments.length}
                             </Typography>
-                        </Box>
-                        <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: { xs: 1, sm: 2 }, width: { xs: '100%', sm: 'auto' } }}>
-                            {canReviewCredit && creditReviewCount > 0 && (
-                                <Button variant="contained" color="warning" onClick={() => setCreditReviewOpen(true)}
-                                    sx={{ borderRadius: '16px', textTransform: 'none', fontWeight: 600, px: { xs: 2, sm: 3 }, py: { xs: 1, sm: 1.5 }, width: { xs: '100%', sm: 'auto' } }}>
-                                    Credit check ({creditReviewCount})
-                                </Button>
-                            )}
-                            <Button
-                                variant="contained"
-                                startIcon={<ScheduleSendIcon />}
-                                onClick={() => setShowGenerateModal(true)}
-                                sx={{
-                                    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-                                    backdropFilter: 'blur(10px)',
-                                    border: '1px solid rgba(255, 255, 255, 0.3)',
-                                    color: 'white',
-                                    borderRadius: '16px',
-                                    textTransform: 'none',
-                                    fontWeight: 600,
-                                    px: { xs: 2, sm: 3 },
-                                    py: { xs: 1, sm: 1.5 },
-                                    width: { xs: '100%', sm: 'auto' },
-                                    '&:hover': { backgroundColor: 'rgba(255, 255, 255, 0.3)', transform: 'translateY(-2px)', boxShadow: '0 8px 20px rgba(0,0,0,0.2)' },
-                                    transition: 'all 0.3s ease'
-                                }}
-                            >
-                                Generate Future Payments
-                            </Button>
-                            <Button
-                                variant="contained"
-                                startIcon={<AddIcon />}
-                                onClick={() => setShowAddPaymentForm(true)}
-                                sx={{
-                                    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-                                    backdropFilter: 'blur(10px)',
-                                    border: '1px solid rgba(255, 255, 255, 0.3)',
-                                    color: 'white',
-                                    borderRadius: '16px',
-                                    textTransform: 'none',
-                                    fontWeight: 600,
-                                    px: { xs: 2, sm: 3 },
-                                    py: { xs: 1, sm: 1.5 },
-                                    width: { xs: '100%', sm: 'auto' },
-                                    '&:hover': { backgroundColor: 'rgba(255, 255, 255, 0.3)', transform: 'translateY(-2px)', boxShadow: '0 8px 20px rgba(0,0,0,0.2)' },
-                                    transition: 'all 0.3s ease'
-                                }}
-                            >
-                                Add New Payment
-                            </Button>
                         </Box>
                     </Box>
-
-                    {/* Statistics */}
-                    <Box sx={{ display: 'flex', gap: { xs: 2, sm: 3 }, alignItems: 'center', flexWrap: 'wrap' }}>
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                            <PaymentIcon sx={{ fontSize: 20 }} />
-                            <Box>
-                                <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>
-                                    Total Payments
-                                </Typography>
-                                <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                    {payments.length}
-                                </Typography>
-                            </Box>
+                    <Divider orientation="vertical" flexItem />
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                        <CheckCircleIcon sx={{ fontSize: 20, color: 'success.main' }} />
+                        <Box>
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                                Paid Payments
+                            </Typography>
+                            <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                                {payments.filter(p => p.paid && !p.is_refund).length}
+                            </Typography>
                         </Box>
-                        <Divider orientation="vertical" flexItem sx={{ bgcolor: 'rgba(255,255,255,0.3)' }} />
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                            <CheckCircleIcon sx={{ fontSize: 20 }} />
-                            <Box>
-                                <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>
-                                    Paid Payments
-                                </Typography>
-                                <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                    {payments.filter(p => p.paid && !p.is_refund).length}
-                                </Typography>
-                            </Box>
+                    </Box>
+                    <Divider orientation="vertical" flexItem />
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                        <TrendingUpIcon sx={{ fontSize: 20, color: 'primary.main' }} />
+                        <Box>
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                                Current Month Revenue
+                            </Typography>
+                            <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                                ${currentMonthRevenue.toFixed(2)}
+                            </Typography>
                         </Box>
-                        <Divider orientation="vertical" flexItem sx={{ bgcolor: 'rgba(255,255,255,0.3)' }} />
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                            <TrendingUpIcon sx={{ fontSize: 20 }} />
-                            <Box>
-                                <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>
-                                    Current Month Revenue
-                                </Typography>
-                                <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                    ${currentMonthRevenue.toFixed(2)}
-                                </Typography>
-                            </Box>
-                        </Box>
-                        <Divider orientation="vertical" flexItem sx={{ bgcolor: 'rgba(255,255,255,0.3)' }} />
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                            <TrendingUpIcon sx={{ fontSize: 20 }} />
-                            <Box>
-                                <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>
-                                    Total Revenue
-                                </Typography>
-                                <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                    ${totalRevenue.toFixed(2)}
-                                </Typography>
-                            </Box>
+                    </Box>
+                    <Divider orientation="vertical" flexItem />
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                        <TrendingUpIcon sx={{ fontSize: 20, color: 'primary.main' }} />
+                        <Box>
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                                Total Revenue
+                            </Typography>
+                            <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                                ${totalRevenue.toFixed(2)}
+                            </Typography>
                         </Box>
                     </Box>
                 </Box>
@@ -1745,8 +1705,8 @@ const handlePrint = () => {
                 sx={{
                     p: 3,
                     borderRadius: '16px',
-                    background: 'linear-gradient(135deg, #ffffff 0%, #f8fafc 100%)',
-                    border: `1px solid ${alpha(theme.palette.divider, 0.08)}`,
+                    bgcolor: 'background.paper',
+                    border: `1px solid ${theme.palette.divider}`,
                     mb: 3
                 }}
             >
@@ -1903,7 +1863,7 @@ const handlePrint = () => {
                                 startIcon={<ReceiptIcon />}
                                 onClick={handlePrintUnpaidStatement}
                                 disabled={(customerBalance.calculated_unpaid_balance || 0) <= 0}
-                                sx={{ mt: { xs: 2, sm: 0 }, backgroundColor: 'white', color: theme.palette.primary.main, '&:hover': { backgroundColor: alpha('#ffffff', 0.9) }, '&.Mui-disabled': { backgroundColor: 'rgba(255,255,255,0.5)' } }}
+                                sx={{ mt: { xs: 2, sm: 0 }, bgcolor: 'background.paper', color: 'primary.main', '&:hover': { bgcolor: alpha(theme.palette.background.paper, 0.9) }, '&.Mui-disabled': { bgcolor: alpha(theme.palette.background.paper, 0.5) } }}
                             >
                                 Print Statement
                             </Button>
@@ -2417,9 +2377,9 @@ const handlePrint = () => {
                             </Box>
                             <Divider sx={{ my: 2 }} />
                             <Typography variant="h6" sx={{ mb: 1 }}>Pending Payments:</Typography>
-                            <Paper variant="outlined" sx={{ mb: 2, background: '#f9f9f9' }}>
+                            <Paper variant="outlined" sx={{ mb: 2, bgcolor: 'background.paper' }}>
                                 {combinedReceiptData.unpaid_items.map((item, index) => (
-                                    <Box key={index} sx={{ display: 'flex', justifyContent: 'space-between', p: 1.5, borderBottom: index !== combinedReceiptData.unpaid_items.length - 1 ? '1px solid #eee' : 'none' }}>
+                                    <Box key={index} sx={{ display: 'flex', justifyContent: 'space-between', p: 1.5, borderBottom: index !== combinedReceiptData.unpaid_items.length - 1 ? `1px solid ${theme.palette.divider}` : 'none' }}>
                                         <Box>
                                             <Typography>{item.description}</Typography>
                                             <Typography variant="caption" color="text.secondary">Date: {item.date}</Typography>

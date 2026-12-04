@@ -40,7 +40,8 @@ import {
     Switch,
     FormControlLabel,
     Tabs,
-    Tab
+    Tab,
+    Link
 } from '@mui/material';
 import {
     Add as AddIcon,
@@ -69,6 +70,12 @@ import {
     UploadFile as UploadFileIcon
 } from '@mui/icons-material';
 import { useAppContext } from '../context/AppContext.js';
+import { useNavigation } from '../context/NavigationContext';
+import { customerStatus as getCustomerStatus } from '../utils/customerStatus';
+import StatusDot from './ui/StatusDot';
+import PlanTag from './ui/PlanTag';
+import DaysLeftBadge from './ui/DaysLeftBadge';
+import Mono from './ui/Mono';
 import { formatStamp } from './formatStamp';
 import { mergeNetworkStatus } from './mergeNetworkStatus';
 import pollNetworkJob from './pollNetworkJob';
@@ -98,7 +105,6 @@ export function shouldShowNetworkStatusChips(mikrotikStatus, hasNetworkModule = 
 }
 
 // --- NEW: Toolbar for bulk actions ---
-const getStatusColor = (isActive) => (isActive ? '#10B981' : '#EF4444');
 const getPlanColor = (planName) => {
     const colors = { 'basic': '#4F46E5', 'premium': '#10B981', 'pro': '#F59E0B', 'enterprise': '#8B5CF6', 'default': '#6B7280' };
     return colors[planName?.toLowerCase()] || colors.default;
@@ -124,15 +130,31 @@ const GridCustomerCard = React.memo(function GridCustomerCard({
 }) {
     const theme = useTheme();
     const plan = customer.subscription_plan;
+    const status = getCustomerStatus(customer);
+    const statusBarColor = status === 'active'
+        ? theme.palette.success.main
+        : status === 'expired'
+            ? theme.palette.error.main
+            : theme.palette.text.disabled;
+    const effectivePrice = ((plan?.price || 0) - (customer.discount || 0)).toFixed(2);
     return (
-                <Card sx={{ position: 'relative', overflow: 'visible', transition: 'all 0.3s', '&:hover': { transform: 'translateY(-4px)', boxShadow: `0 12px 24px ${alpha(theme.palette.common.black, 0.15)}` }, borderRadius: '16px', border: `1px solid ${alpha(theme.palette.divider, 0.08)}` }}>
-                    <Box sx={{ position: 'absolute', top: 0, left: 0, right: 0, height: 4, background: `linear-gradient(90deg, ${getStatusColor(customer.is_subscription_active)}, ${alpha(getStatusColor(customer.is_subscription_active), 0.7)})` }} />
+                <Card sx={{ position: 'relative', overflow: 'visible', transition: 'all 0.3s', '&:hover': { transform: 'translateY(-4px)', boxShadow: `0 12px 24px ${alpha(theme.palette.common.black, 0.15)}` }, borderRadius: '16px', border: `1px solid ${theme.palette.divider}` }}>
+                    <Box sx={{ position: 'absolute', top: 0, left: 0, right: 0, height: 4, borderTopLeftRadius: '16px', borderTopRightRadius: '16px', background: `linear-gradient(90deg, ${statusBarColor}, ${alpha(statusBarColor, 0.7)})` }} />
                     <CardContent sx={{ p: 3 }}>
                         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', mb: 2 }}>
                             <Box sx={{ display: 'flex', gap: 2, flex: 1 }}>
                                 <Avatar sx={{ width: 56, height: 56, background: `linear-gradient(135deg, ${getPlanColor(plan?.name)}, ${alpha(getPlanColor(plan?.name), 0.7)})`, fontSize: '1.5rem', fontWeight: 700 }}>{customer.name.charAt(0).toUpperCase()}</Avatar>
                                 <Box sx={{ flex: 1 }}>
-                                    <Typography variant="h6" sx={{ fontWeight: 700, mb: 0.5 }}>{customer.name}</Typography>
+                                    <Link
+                                        component="button"
+                                        type="button"
+                                        variant="h6"
+                                        underline="hover"
+                                        onClick={(e) => { e.stopPropagation(); actions.openCustomer(customer.id); }}
+                                        sx={{ fontWeight: 700, mb: 0.5, textAlign: 'left', display: 'block' }}
+                                    >
+                                        {customer.name}
+                                    </Link>
                                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.5 }}><PhoneIcon sx={{ fontSize: 14, color: 'text.secondary' }} /><Typography variant="body2" color="text.secondary">{customer.phone}</Typography></Box>
                                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}><LocationOnIcon sx={{ fontSize: 14, color: 'text.secondary' }} /><Typography variant="body2" color="text.secondary">{customer.address}</Typography>
                                         {customer.sector && (
@@ -142,8 +164,37 @@ const GridCustomerCard = React.memo(function GridCustomerCard({
                                             </>
                                         )}
                                     </Box>
-                                    {customer.upstream_provider_name && (
-                                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 0.5 }}><CloudIcon sx={{ fontSize: 14, color: 'text.secondary' }} /><Typography variant="body2" color="text.secondary">{customer.upstream_provider_name}</Typography></Box>
+                                    {(customer.upstream_provider_name || customer.upstream_username) && (
+                                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mt: 0.5, flexWrap: 'wrap' }}>
+                                            <CloudIcon sx={{ fontSize: 14, color: 'text.secondary' }} />
+                                            {customer.upstream_provider_name && (
+                                                <Typography variant="body2" color="text.secondary">{customer.upstream_provider_name}</Typography>
+                                            )}
+                                            {customer.upstream_username && (
+                                                <Typography variant="caption" color="text.secondary">
+                                                    <Mono>{customer.upstream_username}</Mono>
+                                                </Typography>
+                                            )}
+                                        </Box>
+                                    )}
+                                    {(customer.pppoe_username || customer.onu_mac_address || customer.cpe_mac_address) && (
+                                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 0.5, flexWrap: 'wrap' }}>
+                                            {customer.pppoe_username && (
+                                                <Typography variant="caption" color="text.secondary">
+                                                    PPPoE: <Mono>{customer.pppoe_username}</Mono>
+                                                </Typography>
+                                            )}
+                                            {customer.onu_mac_address && (
+                                                <Typography variant="caption" color="text.secondary">
+                                                    ONU: <Mono>{customer.onu_mac_address}</Mono>
+                                                </Typography>
+                                            )}
+                                            {customer.cpe_mac_address && (
+                                                <Typography variant="caption" color="text.secondary">
+                                                    CPE: <Mono>{customer.cpe_mac_address}</Mono>
+                                                </Typography>
+                                            )}
+                                        </Box>
                                     )}
                                     {customer.notes && (
                                         <Tooltip title={<span style={{ whiteSpace: 'pre-wrap' }}>{customer.notes}</span>} placement="bottom-start">
@@ -168,19 +219,40 @@ const GridCustomerCard = React.memo(function GridCustomerCard({
                                         sx={{ m: 0 }}
                                     />
                                 )}
-                                <Chip label={customer.is_subscription_active ? 'Active' : 'Canceled'} size="small" sx={{ backgroundColor: alpha(getStatusColor(customer.is_subscription_active), 0.1), color: getStatusColor(customer.is_subscription_active), fontWeight: 600, fontSize: '0.75rem', border: `1px solid ${alpha(getStatusColor(customer.is_subscription_active), 0.2)}` }} />
+                                <Typography variant="body2" component="div" sx={{ fontWeight: 600 }}>
+                                    <StatusDot status={status} />
+                                </Typography>
                                 {canServeAtDesk && (
-                                    <Chip label={`Balance: $${customer.balance.toFixed(2)}`} size="small" sx={{ backgroundColor: alpha(customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, 0.1), color: customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, fontWeight: 600, fontSize: '0.75rem', border: `1px solid ${alpha(customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, 0.2)}` }} />
+                                    <Chip label={`Balance: $${customer.balance.toFixed(2)}`} size="small" sx={{ backgroundColor: alpha(customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, 0.1), color: customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, fontWeight: 600, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums', border: `1px solid ${alpha(customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, 0.2)}` }} />
                                 )}
                                 {actions.renderUpstreamStatusChip(customer, isSyncing, networkMode)}
                             </Box>
                         </Box>
                         <Divider sx={{ my: 2, opacity: 0.6 }} />
                         <Grid container spacing={2} sx={{ mb: 2 }}>
-                            <Grid item xs={6}><Box><Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>Plan</Typography><Typography variant="body2" sx={{ fontWeight: 600 }}>{plan?.name || 'N/A'}</Typography></Box></Grid>
-                            <Grid item xs={6}><Box><Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>Price</Typography><Typography variant="body2" sx={{ fontWeight: 600 }}>${((plan?.price || 0) - customer.discount).toFixed(2)}</Typography></Box></Grid>
-                            <Grid item xs={6}><Box><Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>Start Date</Typography><Typography variant="body2" sx={{ fontWeight: 600 }}>{new Date(customer.subscription_start_date).toLocaleDateString()}</Typography></Box></Grid>
-                            <Grid item xs={6}><Box><Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>Expiry Date</Typography><Typography variant="body2" sx={{ fontWeight: 600 }}>{new Date(customer.subscription_expiry_date).toLocaleDateString()}</Typography></Box></Grid>
+                            <Grid item xs={6}>
+                                <Box>
+                                    <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'block', mb: 0.5 }}>Plan</Typography>
+                                    {plan?.name ? (
+                                        <PlanTag name={plan.name} price={`$${effectivePrice}`} />
+                                    ) : (
+                                        <Typography variant="body2" sx={{ fontWeight: 600 }}>N/A</Typography>
+                                    )}
+                                </Box>
+                            </Grid>
+                            <Grid item xs={6}><Box><Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>Price</Typography><Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>${effectivePrice}</Typography></Box></Grid>
+                            <Grid item xs={6}><Box><Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>Start Date</Typography><Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{customer.subscription_start_date ? new Date(customer.subscription_start_date).toLocaleDateString() : '—'}</Typography></Box></Grid>
+                            <Grid item xs={6}>
+                                <Box>
+                                    <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'block', mb: 0.25 }}>Expiry Date</Typography>
+                                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                                        <Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                                            {customer.subscription_expiry_date ? new Date(customer.subscription_expiry_date).toLocaleDateString() : '—'}
+                                        </Typography>
+                                        <DaysLeftBadge expiryDate={customer.subscription_expiry_date} />
+                                    </Box>
+                                </Box>
+                            </Grid>
                         </Grid>
                         {canServeAtDesk && (
                             <>
@@ -212,7 +284,7 @@ const GridCustomerCard = React.memo(function GridCustomerCard({
                                                 {payments.length > 0 ? payments.map(p => (
                                                     <TableRow key={p.id}>
                                                         <TableCell>{new Date(p.date).toLocaleDateString()}</TableCell>
-                                                        <TableCell sx={{ fontWeight: 600 }}>${p.amount.toFixed(2)}</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>${p.amount.toFixed(2)}</TableCell>
                                                         <TableCell>{renderPaymentStatusChip(p)}</TableCell>
                                                         <TableCell>{actions.renderPaymentAction(p)}</TableCell>
                                                     </TableRow>
@@ -263,9 +335,43 @@ const ListCustomerRow = React.memo(function ListCustomerRow({
                         {customer.name.charAt(0).toUpperCase()}
                     </Avatar>
                     <Box>
-                        <Typography variant="body1" sx={{ fontWeight: 600 }}>{customer.name}</Typography>
+                        <Link
+                            component="button"
+                            type="button"
+                            variant="body1"
+                            underline="hover"
+                            onClick={(e) => { e.stopPropagation(); actions.openCustomer(customer.id); }}
+                            sx={{ fontWeight: 700, textAlign: 'left', display: 'block' }}
+                        >
+                            {customer.name}
+                        </Link>
                         <Typography variant="body2" color="text.secondary">{customer.address}</Typography>
-                        {customer.upstream_provider_name && <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>Upstream: {customer.upstream_provider_name}</Typography>}
+                        {(customer.upstream_provider_name || customer.upstream_username) && (
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                                Upstream: {customer.upstream_provider_name || ''}
+                                {customer.upstream_provider_name && customer.upstream_username ? ' · ' : ''}
+                                {customer.upstream_username && <Mono>{customer.upstream_username}</Mono>}
+                            </Typography>
+                        )}
+                        {(customer.pppoe_username || customer.onu_mac_address || customer.cpe_mac_address) && (
+                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                                {customer.pppoe_username && (
+                                    <Typography variant="caption" color="text.secondary">
+                                        PPPoE: <Mono>{customer.pppoe_username}</Mono>
+                                    </Typography>
+                                )}
+                                {customer.onu_mac_address && (
+                                    <Typography variant="caption" color="text.secondary">
+                                        ONU: <Mono>{customer.onu_mac_address}</Mono>
+                                    </Typography>
+                                )}
+                                {customer.cpe_mac_address && (
+                                    <Typography variant="caption" color="text.secondary">
+                                        CPE: <Mono>{customer.cpe_mac_address}</Mono>
+                                    </Typography>
+                                )}
+                            </Box>
+                        )}
                         {customer.notes && (
                             <Tooltip title={<span style={{ whiteSpace: 'pre-wrap' }}>{customer.notes}</span>}>
                                 <Typography variant="caption" color="text.secondary"
@@ -280,20 +386,17 @@ const ListCustomerRow = React.memo(function ListCustomerRow({
             </TableCell>
             <TableCell>{customer.phone}</TableCell>
             <TableCell>
-                <Typography variant="body2" sx={{ fontWeight: 500 }}>{plan?.name || 'N/A'}</Typography>
-                <Typography variant="caption" color="text.secondary">${((plan?.price || 0) - customer.discount).toFixed(2)}</Typography>
+                {plan?.name ? (
+                    <PlanTag name={plan.name} price={`$${((plan.price || 0) - (customer.discount || 0)).toFixed(2)}`} />
+                ) : (
+                    <Typography variant="body2" color="text.secondary">N/A</Typography>
+                )}
             </TableCell>
             <TableCell>
                 <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, alignItems: 'flex-start' }}>
-                    <Chip
-                        label={customer.is_subscription_active ? 'Active' : 'Canceled'}
-                        size="small"
-                        sx={{
-                            backgroundColor: alpha(getStatusColor(customer.is_subscription_active), 0.1),
-                            color: getStatusColor(customer.is_subscription_active),
-                            fontWeight: 600,
-                        }}
-                    />
+                    <Typography variant="body2" component="div" sx={{ fontWeight: 600 }}>
+                        <StatusDot status={getCustomerStatus(customer)} />
+                    </Typography>
                     {actions.renderUpstreamStatusChip(customer, isSyncing, networkMode)}
                 </Box>
             </TableCell>
@@ -311,11 +414,19 @@ const ListCustomerRow = React.memo(function ListCustomerRow({
                             backgroundColor: alpha(customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main, 0.1),
                             color: customer.balance >= 0 ? theme.palette.success.main : theme.palette.error.main,
                             fontWeight: 600,
+                            fontVariantNumeric: 'tabular-nums',
                         }}
                     />
                 </TableCell>
             )}
-            <TableCell>{new Date(customer.subscription_expiry_date).toLocaleDateString()}</TableCell>
+            <TableCell>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                    <Typography variant="body2" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                        {customer.subscription_expiry_date ? new Date(customer.subscription_expiry_date).toLocaleDateString() : '—'}
+                    </Typography>
+                    <DaysLeftBadge expiryDate={customer.subscription_expiry_date} />
+                </Box>
+            </TableCell>
             {canServeAtDesk && (
                 <TableCell onClick={(e) => e.stopPropagation()} sx={{ whiteSpace: 'nowrap' }}>
                     {/* Stop propagation so clicking buttons doesn't select the row */}
@@ -509,6 +620,7 @@ const SubscriptionsView = ({
 }) => {
     const theme = useTheme();
     const { apiService, user, hasModule } = useAppContext();
+    const { openCustomer } = useNavigation();
     // 'employee'/'collector' (and anyone else without admin/finance) get a
     // read-only view of Subscriptions: status only, no balance, no header
     // stats, no action buttons -- enforced here for the UI and separately
@@ -1472,12 +1584,13 @@ const SubscriptionsView = ({
     latestHandlersRef.current = {
         fetchCustomerPayments, openEditCustomerDialog, handleSubscriptionAction,
         handleSendWAReminder, handleDeleteCustomer, handleToggleWA, handleSelectClick,
-        renderUpstreamStatusChip, renderPaymentAction,
+        renderUpstreamStatusChip, renderPaymentAction, openCustomer,
     };
     const cardActions = React.useMemo(() => {
         const h = () => latestHandlersRef.current;
         return {
             hasWhatsApp,
+            openCustomer: (id) => h().openCustomer(id),
             fetchCustomerPayments: (...a) => h().fetchCustomerPayments(...a),
             openEditCustomerDialog: (...a) => h().openEditCustomerDialog(...a),
             handleSendWAReminder: (...a) => h().handleSendWAReminder(...a),
@@ -1547,64 +1660,72 @@ const SubscriptionsView = ({
             .toFixed(2);
     }, [customers]);
 
+    const totalCustomerCount = pagination?.total ?? customers.length;
+
     return (
-        <Box sx={{ p: 3, background: 'linear-gradient(135deg, #f6f9fc 0%, #ffffff 100%)', minHeight: '100vh' }}>
-            <Paper elevation={0} sx={{ p: 4, mb: 4, borderRadius: '24px', background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)', color: 'white', position: 'relative', overflow: 'hidden' }}>
-                <Box sx={{ position: 'absolute', top: -50, right: -50, width: 200, height: 200, borderRadius: '50%', background: alpha('#ffffff', 0.1), filter: 'blur(1px)' }} />
-                <Box sx={{ position: 'relative', zIndex: 1 }}>
-                    <Box sx={{ display: 'flex', flexDirection: { xs: 'column', md: 'row' }, justifyContent: 'space-between', alignItems: { xs: 'stretch', md: 'flex-start' }, gap: { xs: 2, md: 0 }, mb: 3 }}>
-                        <Box>
-                            <Typography variant="h4" sx={{ fontWeight: 700, mb: 1 }}>Subscriptions Management</Typography>
-                            <Typography variant="body1" sx={{ opacity: 0.9 }}>Manage customer subscriptions and track payments</Typography>
-                        </Box>
-                        {canServeAtDesk && (
-                            <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 2 }}>
-                                {canManageSubscriptions && <Button variant="contained" startIcon={<DownloadIcon />} onClick={handleExportCSV} sx={{ backgroundColor: 'rgba(255, 255, 255, 0.2)', backdropFilter: 'blur(10px)', border: '1px solid rgba(255, 255, 255, 0.3)', color: 'white', borderRadius: '16px', textTransform: 'none', fontWeight: 600, px: 3, py: 1.5, '&:hover': { backgroundColor: 'rgba(255, 255, 255, 0.3)', transform: 'translateY(-2px)', boxShadow: '0 8px 20px rgba(0,0,0,0.2)' }, transition: 'all 0.3s ease' }}>
-                                    Export CSV
-                                </Button>}
-                                {isAdmin && <Button variant="contained" startIcon={<UploadFileIcon />} onClick={() => setImportOpen(true)} sx={{ backgroundColor: 'rgba(255, 255, 255, 0.2)', backdropFilter: 'blur(10px)', border: '1px solid rgba(255, 255, 255, 0.3)', color: 'white', borderRadius: '16px', textTransform: 'none', fontWeight: 600, px: 3, py: 1.5, '&:hover': { backgroundColor: 'rgba(255, 255, 255, 0.3)', transform: 'translateY(-2px)', boxShadow: '0 8px 20px rgba(0,0,0,0.2)' }, transition: 'all 0.3s ease' }}>
-                                    Import
-                                </Button>}
-                                <Button variant="contained" startIcon={<AddIcon />} onClick={() => setShowAddCustomerForm(!showAddCustomerForm)} sx={{ backgroundColor: 'rgba(255, 255, 255, 0.2)', backdropFilter: 'blur(10px)', border: '1px solid rgba(255, 255, 255, 0.3)', color: 'white', borderRadius: '16px', textTransform: 'none', fontWeight: 600, px: 3, py: 1.5, '&:hover': { backgroundColor: 'rgba(255, 255, 255, 0.3)', transform: 'translateY(-2px)', boxShadow: '0 8px 20px rgba(0,0,0,0.2)' }, transition: 'all 0.3s ease' }}>
-                                    {showAddCustomerForm ? 'Hide Form' : 'Add Customer'}
-                                </Button>
-                            </Box>
-                        )}
+        <Box sx={{ p: { xs: 2, sm: 3 } }}>
+            <Paper elevation={0} sx={{ p: 3, mb: 3, borderRadius: '16px', bgcolor: 'background.paper', border: `1px solid ${theme.palette.divider}` }}>
+                <Box sx={{ display: 'flex', flexDirection: { xs: 'column', md: 'row' }, justifyContent: 'space-between', alignItems: { xs: 'stretch', md: 'center' }, gap: 2 }}>
+                    <Box>
+                        <Typography variant="h5" sx={{ fontWeight: 700 }}>Subscriptions</Typography>
+                        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25, fontVariantNumeric: 'tabular-nums' }}>
+                            {totalCustomerCount} {totalCustomerCount === 1 ? 'customer' : 'customers'}
+                        </Typography>
                     </Box>
-                    {canManageSubscriptions && (
+                    {canServeAtDesk && (
+                        <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 1.5, flexWrap: 'wrap' }}>
+                            {canManageSubscriptions && (
+                                <Button variant="outlined" startIcon={<DownloadIcon />} onClick={handleExportCSV}>
+                                    Export CSV
+                                </Button>
+                            )}
+                            {isAdmin && (
+                                <Button variant="outlined" startIcon={<UploadFileIcon />} onClick={() => setImportOpen(true)}>
+                                    Import
+                                </Button>
+                            )}
+                            <Button variant="contained" startIcon={<AddIcon />} onClick={() => setShowAddCustomerForm(!showAddCustomerForm)}>
+                                {showAddCustomerForm ? 'Hide Form' : 'Add customer'}
+                            </Button>
+                        </Box>
+                    )}
+                </Box>
+                {canManageSubscriptions && (
+                    <>
+                        <Divider sx={{ my: 2 }} />
                         <Box sx={{ display: 'flex', gap: 3, alignItems: 'center', flexWrap: 'wrap' }}>
                             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                <GroupIcon sx={{ fontSize: 20 }} />
+                                <GroupIcon sx={{ fontSize: 20, color: 'text.secondary' }} />
                                 <Box>
-                                    <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>Total Customers</Typography>
-                                    <Typography variant="h6" sx={{ fontWeight: 700 }}>{pagination?.total || 0}</Typography>
+                                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>Total Customers</Typography>
+                                    <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{pagination?.total || 0}</Typography>
                                 </Box>
                             </Box>
-                            <Divider orientation="vertical" flexItem sx={{ bgcolor: 'rgba(255,255,255,0.3)' }} />
+                            <Divider orientation="vertical" flexItem />
                             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                <CheckCircleIcon sx={{ fontSize: 20 }} />
+                                <CheckCircleIcon sx={{ fontSize: 20, color: 'success.main' }} />
                                 <Box>
-                                    <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>Active Subscriptions</Typography>
-                                    <Typography variant="h6" sx={{ fontWeight: 700 }}>{customers.filter(c => c.is_subscription_active).length}</Typography>
+                                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>Active Subscriptions</Typography>
+                                    <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{customers.filter(c => c.is_subscription_active).length}</Typography>
                                 </Box>
                             </Box>
-                            <Divider orientation="vertical" flexItem sx={{ bgcolor: 'rgba(255,255,255,0.3)' }} />
+                            <Divider orientation="vertical" flexItem />
                             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                <TrendingUpIcon sx={{ fontSize: 20 }} />
+                                <TrendingUpIcon sx={{ fontSize: 20, color: 'primary.main' }} />
                                 <Box>
-                                    <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>Est. Monthly Revenue</Typography>
-                                    <Typography variant="h6" sx={{ fontWeight: 700 }}>
+                                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>Est. Monthly Revenue</Typography>
+                                    <Typography variant="h6" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
                                         ${estimatedRevenue}
                                     </Typography>
                                 </Box>
                             </Box>
                         </Box>
-                    )}
-                </Box>
+                    </>
+                )}
             </Paper>
 
             <Collapse in={showAddCustomerForm} unmountOnExit>
-                <Paper sx={{ p: 4, borderRadius: '20px', background: 'linear-gradient(135deg, #ffffff 0%, #f8fafc 100%)', border: `1px solid ${alpha(theme.palette.divider, 0.08)}`, mb: 4 }}>
+                <Paper sx={{ p: 4, borderRadius: '16px', bgcolor: 'background.paper', border: `1px solid ${theme.palette.divider}`, mb: 4 }}>
                     <Typography variant="h6" sx={{ mb: 3, fontWeight: 700 }}>Add New Customer</Typography>
                     <Grid container spacing={3}>
                         <Grid item xs={12} md={6}><TextField fullWidth label="Name" value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} /></Grid>
@@ -1903,7 +2024,7 @@ const SubscriptionsView = ({
 
                         {!isCashierOnly && hasModule('network') && businessSettings?.network_mode === 'local_mikrotik' && editingCustomer?.network_device_id && editingCustomer?.pppoe_username && (
                             <Grid item xs={12}>
-                                <Box sx={{ p: 2, borderRadius: '12px', border: `1px solid ${alpha(theme.palette.divider, 0.15)}`, bgcolor: '#f8fafc' }}>
+                                <Box sx={{ p: 2, borderRadius: '12px', border: `1px solid ${theme.palette.divider}`, bgcolor: alpha(theme.palette.primary.main, 0.04) }}>
                                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
                                         <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Network Status (Mikrotik)</Typography>
                                         <Button size="small" onClick={() => fetchNetworkStatus(editingCustomer.id)} disabled={mikrotikStatusLoading}>
@@ -1941,7 +2062,7 @@ const SubscriptionsView = ({
                         )}
                         {!isCashierOnly && hasModule('upstream_sync') && businessSettings?.network_mode === 'upstream_bridge' && editingCustomer?.upstream_provider_id && editingCustomer?.upstream_username && (
                             <Grid item xs={12}>
-                                <Box sx={{ p: 2, borderRadius: '12px', border: `1px solid ${alpha(theme.palette.divider, 0.15)}`, bgcolor: '#f8fafc' }}>
+                                <Box sx={{ p: 2, borderRadius: '12px', border: `1px solid ${theme.palette.divider}`, bgcolor: alpha(theme.palette.primary.main, 0.04) }}>
                                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
                                         <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Network Status (Upstream Portal)</Typography>
                                         <Button size="small" onClick={() => fetchUpstreamStatus(editingCustomer.id)} disabled={upstreamSyncLoading}>
@@ -2002,7 +2123,7 @@ const SubscriptionsView = ({
             <Dialog open={Boolean(paymentsModalCustomer)} onClose={closePaymentsModal} maxWidth="md" fullWidth>
                 <DialogTitle sx={{ fontWeight: 700 }}>Payments History - {paymentsModalCustomer?.name}</DialogTitle>
                 <Box sx={{ px: 3, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
-                    <Typography variant="body2" color="text.secondary">
+                    <Typography variant="body2" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
                         Owed: <strong>${modalOwed.toFixed(2)}</strong>
                         {modalCollectedPending > 0 && <> · Collected, awaiting confirmation: <strong>${modalCollectedPending.toFixed(2)}</strong></>}
                     </Typography>
@@ -2049,7 +2170,7 @@ const SubscriptionsView = ({
                                     {payments.length > 0 ? payments.map(p => (
                                         <TableRow key={p.id}>
                                             <TableCell>{new Date(p.date).toLocaleDateString()}</TableCell>
-                                            <TableCell sx={{ fontWeight: 600 }}>${p.amount.toFixed(2)}</TableCell>
+                                            <TableCell sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>${p.amount.toFixed(2)}</TableCell>
                                             <TableCell>{renderPaymentStatusChip(p)}</TableCell>
                                             <TableCell>{renderPaymentAction(p)}</TableCell>
                                         </TableRow>
