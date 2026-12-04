@@ -261,6 +261,7 @@ const rawApiService = {
         const response = await api.get(`/customers`, { params: { page: page, per_page: perPage, search: searchQuery, sort_by: sort_by, reseller_id: reseller_id, status: status, sort_desc: sortDesc, expiry_day: expiryDay } });
         return response.data; // Returns the data object directly
     },
+    fetchCustomer: (id) => api.get(`/customers/${id}`),
     addCustomer: (customerData) => api.post(`/customers`, customerData),
     // Customer import wizard (docs/superpowers/specs/2026-09-30-customer-import-wizard-design.md).
     downloadImportTemplate: () => api.get('/customers/import/template', { responseType: 'blob' }),
