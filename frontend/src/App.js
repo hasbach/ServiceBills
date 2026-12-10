@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
     Typography, Box, CircularProgress, Snackbar, Alert, Drawer, ListItemButton,
     ListItemIcon, ListItemText, useTheme, useMediaQuery,
@@ -37,7 +37,6 @@ import { AppContextProvider, useAppContext, apiService } from './context/AppCont
 import DashboardView from './components/DashboardView.js';
 import SubscriptionsView from './components/SubscriptionsView.js';
 import PaymentsView from './components/PaymentsView.js';
-import ReportsView from './components/ReportsView.js';
 import SettingsView from './components/SettingsView.js';
 import SubscriptionPlansView from './components/SubscriptionPlansView.js';
 import ReceiptsView from './components/ReceiptsView.js';
@@ -56,15 +55,17 @@ import LandingView from './components/LandingView.js';
 import TermsView from './components/TermsView.js';
 import ServiceManagementView from './components/ServiceManagementView.js';
 import FinanceView from './components/FinanceView.js';
-import EnhancedReportsView from './components/EnhancedReportsView.js';
 import MessagingView from './components/MessagingView.js';
 import UpstreamProviderManagementView from './components/UpstreamProviderManagementView.js';
 import NetworkDeviceManagementView from './components/NetworkDeviceManagementView.js';
 import NetworkTreeView from './components/NetworkTreeView.js';
 import OAuthConsentView from './components/OAuthConsentView.js';
-import NetworkMapPage from './components/NetworkMapPage.js';
 import CSAgentVoiceTest from './components/CSAgentVoiceTest.js';
 import ErrorBoundary from './components/ErrorBoundary.js';
+
+const ReportsView = lazy(() => import('./components/ReportsView.js'));
+const EnhancedReportsView = lazy(() => import('./components/EnhancedReportsView.js'));
+const NetworkMapPage = lazy(() => import('./components/NetworkMapPage.js'));
 
 // ── Navigation config ────────────────────────────────────────────────────────
 const NAV_ITEMS = [
@@ -325,7 +326,9 @@ const MainApp = ({
                         isMobile={isMobile} user={user} onLogout={logout} />
                     {isOnprem && <LicenseBanner onEnterLicense={() => navigate('settings', { tab: 'license' })} />}
                     <Box component="main" sx={{ px: { xs: 1, sm: 2, md: 3 }, py: { xs: 1.5, sm: 2, md: 3 } }}>
-                        {renderView()}
+                        <Suspense fallback={<CircularProgress aria-label="Loading page" />}>
+                            {renderView()}
+                        </Suspense>
                     </Box>
                     {isOnprem && systemInfo?.app_version && (
                         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', textAlign: 'center', pb: 2 }}>
