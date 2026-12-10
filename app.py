@@ -11375,10 +11375,15 @@ def get_dashboard_metrics():
 @app.route('/api/service-statuses', methods=['GET']) # ADDED: New endpoint for all statuses
 @jwt_required()
 def get_all_service_statuses():
-    statuses = tenant_query(ServiceStatus).join(Customer).order_by(ServiceStatus.last_updated.desc()).all()
+    statuses = (tenant_query(ServiceStatus)
+                .join(Customer)
+                .with_entities(ServiceStatus.id, Customer.name.label('customer_name'),
+                               ServiceStatus.status, ServiceStatus.last_updated, ServiceStatus.notes)
+                .order_by(ServiceStatus.last_updated.desc())
+                .all())
     return jsonify([{
         'id': s.id,
-        'customer_name': s.customer.name, # Added customer name
+        'customer_name': s.customer_name,
         'status': s.status,
         'last_updated': s.last_updated.strftime('%Y-%m-%d %H:%M:%S'),
         'notes': s.notes
