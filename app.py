@@ -5740,7 +5740,9 @@ def refresh_agent_mode_network_status_for_tenant(tenant_id):
                     _expire_job_if_stale(outstanding)
                     if outstanding.status in ('pending', 'claimed'):
                         continue
-                job, error = _create_scheduled_device_job(device, operation)
+                # Commit tenant-wide maintenance with the first job of this refresh.
+                job, error = _create_scheduled_device_job(
+                    device, operation, run_tenant_maintenance=(created == 0))
                 if error:
                     logging.warning(
                         f"Scheduled {operation} for device {device.id} (tenant {tenant_id}) "
@@ -16808,7 +16810,7 @@ def _create_device_job(device, operation, params=None, commit=True):
     return job, None
 
 
-def _create_scheduled_device_job(device, operation):
+def _create_scheduled_device_job(device, operation, *, run_tenant_maintenance=True):
     """Agent-mode-only sibling of _create_device_job for the periodic
     freshness scheduler (see docs/superpowers/specs/
     2026-09-17-network-tree-scheduled-freshness-design.md). Never called
@@ -16842,8 +16844,9 @@ def _create_scheduled_device_job(device, operation):
         operation=operation, params={'_scheduled': True},
         requested_by_user_id=None,
     )
-    _sweep_stale_agent_jobs(device.tenant_id)
-    _prune_stale_agent_jobs(device.tenant_id)
+    if run_tenant_maintenance:
+        _sweep_stale_agent_jobs(device.tenant_id)
+        _prune_stale_agent_jobs(device.tenant_id)
     db.session.add(job)
     db.session.commit()
     return job, None
