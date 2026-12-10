@@ -1,5 +1,7 @@
 """Tests for the scheduled ONU/CPE-location freshness job. See
 docs/superpowers/specs/2026-09-17-network-tree-scheduled-freshness-design.md."""
+from unittest.mock import patch
+
 import app as appmod
 from tests.conftest import make_tenant
 
@@ -63,7 +65,11 @@ def test_create_scheduled_device_job_rejects_unsupported_operation_for_device_ty
 def test_refresh_creates_both_jobs_for_an_agent_mode_olt(app, client):
     tenant_id, device_id = _make_agent_mode_tenant_with_olt(app, client, "Sched D", "sched_d_admin")
     with app.app_context():
-        appmod.refresh_agent_mode_network_status_for_tenant(tenant_id)
+        with patch.object(appmod, '_sweep_stale_agent_jobs', wraps=appmod._sweep_stale_agent_jobs) as sweep, \
+                patch.object(appmod, '_prune_stale_agent_jobs', wraps=appmod._prune_stale_agent_jobs) as prune:
+            appmod.refresh_agent_mode_network_status_for_tenant(tenant_id)
+        sweep.assert_called_once_with(tenant_id)
+        prune.assert_called_once_with(tenant_id)
         jobs = appmod.NetworkAgentJob.query.filter_by(tenant_id=tenant_id, device_id=device_id).all()
         operations = sorted(j.operation for j in jobs)
         assert operations == ['cpe_locations', 'olt_status']
