@@ -72,3 +72,41 @@ def test_payments_page_totals_are_net_of_refunds(app, client):
     assert totals["paid"] == {"count": 1, "amount": 25}
     # The voided refund is not a bill: it's in no unpaid bucket.
     assert totals["unpaid"]["count"] == 0 and totals["uncollected"]["count"] == 0
+
+def test_revenue_groups_payments_without_loading_payment_objects(app, client):
+    from sqlalchemy import event
+
+    headers, _ = _setup(client, "grouped")
+    _setup(client, "other_tenant")
+    second_customer = _make_customer(client, headers, _make_plan(client, headers, name="Fiber"))
+    tenant_id = _tenant_id("grouped")
+    with flask_app.app_context():
+        db.session.add_all([
+            Payment(tenant_id=tenant_id, customer_id=second_customer, amount=2.75,
+                    date=SEPT, paid=True, paid_at=SEPT),
+            Payment(tenant_id=tenant_id, customer_id=second_customer, amount=2.75,
+                    date=OCT, paid=True, paid_at=OCT, is_refund=True),
+        ])
+        db.session.commit()
+
+    loaded = []
+    def track_load(payment, context):
+        loaded.append(payment.id)
+
+    event.listen(Payment, "load", track_load)
+    try:
+        report = client.get("/api/reports/revenue", headers=headers)
+    finally:
+        event.remove(Payment, "load", track_load)
+
+    assert report.status_code == 200
+    assert report.get_json() == {
+        "total_revenue": 25, "refund_total": 17.75, "payment_count": 2,
+        "plan_revenue": {"Basic": 25, "Fiber": 0},
+    }
+    assert loaded == []
+
+    empty = client.get("/api/reports/revenue?end_date=2020-01-01", headers=headers)
+    assert empty.get_json() == {
+        "total_revenue": 0, "refund_total": 0, "payment_count": 0, "plan_revenue": {},
+    }
