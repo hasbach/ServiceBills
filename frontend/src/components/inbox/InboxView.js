@@ -34,6 +34,10 @@ const InboxView = ({ openConversationId = null, renderComposer = null, headerExt
         } catch (e) { /* polling: stay quiet */ }
     }, [apiService, filter, search]);
 
+    // Marking a thread read must refresh the list using its current filters.
+    const latestLoadList = useRef(loadList);
+    useEffect(() => { latestLoadList.current = loadList; }, [loadList]);
+
     const loadThread = useCallback(async (id, { markRead = false } = {}) => {
         if (!id) return;
         try {
@@ -47,12 +51,12 @@ const InboxView = ({ openConversationId = null, renderComposer = null, headerExt
             });
             if (markRead && res.data.conversation?.unread_count > 0) {
                 await apiService.markInboxRead(id);
-                loadList();
+                latestLoadList.current();
             }
         } catch (e) {
             if (e.response?.status === 404) { setSelectedId(null); setThread(null); }
         }
-    }, [apiService, loadList]);
+    }, [apiService]);
 
     useEffect(() => {
         const t = setTimeout(loadList, search ? 300 : 0); // debounce typing
