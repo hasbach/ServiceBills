@@ -12624,29 +12624,29 @@ def get_revenue_report():
         # _customer_income_by_month): counted when paid, whole business-local
         # days from start to end inclusive.
         start_day, end_day = _report_days(start_date_str, end_date_str)
-        payments = _customer_income_query(start_day, end_day).options(
-            db.joinedload(Payment.customer).joinedload(Customer.subscription_plan)
-        ).all()
+        is_refund = Payment.is_refund.is_(True)
+        groups = (_customer_income_query(start_day, end_day)
+                  .outerjoin(Payment.customer)
+                  .outerjoin(Customer.subscription_plan)
+                  .with_entities(
+                      SubscriptionPlan.name,
+                      func.sum(_signed_payment_amount()).label('net'),
+                      func.sum(db.case((is_refund, Payment.amount))).label('refunds'),
+                      func.count(db.case((Payment.is_refund.isnot(True), 1))).label('payments'),
+                  )
+                  .group_by(SubscriptionPlan.name)
+                  .all())
 
-        def signed(p):
-            return -p.amount if p.is_refund else p.amount
-
-        total_revenue = sum(signed(p) for p in payments)
-        refund_total = sum(p.amount for p in payments if p.is_refund)
-
-        # Group by subscription plan
-        plan_revenue = {}
-        for payment in payments:
-            customer = payment.customer
-            if customer and customer.subscription_plan:
-                plan = customer.subscription_plan
-                plan_revenue[plan.name] = plan_revenue.get(plan.name, 0) + signed(payment)
+        # Rows without a linked plan still contribute to the overall totals.
+        total_revenue = sum(row.net for row in groups)
+        refund_total = sum(row.refunds for row in groups if row.refunds is not None)
+        plan_revenue = {row.name: row.net for row in groups if row.name is not None}
 
         return jsonify({
             'total_revenue': total_revenue,
             'refund_total': refund_total,
             'plan_revenue': plan_revenue,
-            'payment_count': sum(1 for p in payments if not p.is_refund)
+            'payment_count': sum(row.payments for row in groups)
         })
     except Exception as e:
         traceback.print_exc()
