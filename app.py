@@ -11304,8 +11304,11 @@ def get_dashboard_metrics():
     end_date = (datetime.strptime(end_date_str, '%Y-%m-%d').replace(hour=23, minute=59, second=59)
                 if end_date_str else None)
 
-    total_customers = tenant_query(Customer).count()
-    active_customers = tenant_query(Customer).filter_by(is_subscription_active=True).count()
+    total_customers, active_customers, outstanding_balance = tenant_query(Customer).with_entities(
+        func.count(Customer.id),
+        func.count(db.case((Customer.is_subscription_active.is_(True), 1))),
+        func.coalesce(func.sum(db.case((Customer.balance < 0, Customer.balance), else_=0)), 0),
+    ).one()
 
     # Income: the one shared definition (see _customer_income_by_month), with
     # the chosen days taken on the business's own calendar.
@@ -11318,29 +11321,26 @@ def get_dashboard_metrics():
     total_revenue = float(customer_revenue) + reseller_revenue
 
     # employee_id set = a payroll payment, regardless of what the category is named.
-    manual_query = tenant_query(Expense).filter_by(is_credit=False).filter(Expense.employee_id.is_(None))
-    payroll_exp_query = tenant_query(Expense).filter_by(is_credit=False).filter(Expense.employee_id.isnot(None))
+    expense_query = tenant_query(Expense).filter_by(is_credit=False)
     supplier_query = tenant_query(SupplierPayment)
     # Legacy salary payments predating Expense-based payroll -- still counted.
     legacy_payroll_query = tenant_query(SalaryPayment)
     if start_date:
-        manual_query = manual_query.filter(Expense.date >= start_date)
-        payroll_exp_query = payroll_exp_query.filter(Expense.date >= start_date)
+        expense_query = expense_query.filter(Expense.date >= start_date)
         supplier_query = supplier_query.filter(SupplierPayment.payment_date >= start_date)
         legacy_payroll_query = legacy_payroll_query.filter(SalaryPayment.payment_date >= start_date)
     if end_date:
-        manual_query = manual_query.filter(Expense.date <= end_date)
-        payroll_exp_query = payroll_exp_query.filter(Expense.date <= end_date)
+        expense_query = expense_query.filter(Expense.date <= end_date)
         supplier_query = supplier_query.filter(SupplierPayment.payment_date <= end_date)
         legacy_payroll_query = legacy_payroll_query.filter(SalaryPayment.payment_date <= end_date)
 
-    manual_expenses = sum(expense.amount for expense in manual_query.all())
-    supplier_expenses = sum(sp.amount for sp in supplier_query.all())
-    payroll_expenses = (sum(exp.amount for exp in payroll_exp_query.all())
-                         + sum(sal.amount for sal in legacy_payroll_query.all()))
+    manual_expenses, payroll_expenses = expense_query.with_entities(
+        func.coalesce(func.sum(db.case((Expense.employee_id.is_(None), Expense.amount), else_=0)), 0),
+        func.coalesce(func.sum(db.case((Expense.employee_id.isnot(None), Expense.amount), else_=0)), 0),
+    ).one()
+    supplier_expenses = supplier_query.with_entities(func.coalesce(func.sum(SupplierPayment.amount), 0)).scalar()
+    payroll_expenses += legacy_payroll_query.with_entities(func.coalesce(func.sum(SalaryPayment.amount), 0)).scalar()
     total_expenses = manual_expenses + supplier_expenses + payroll_expenses + upstream_expenses
-    # Outstanding balance should be the sum of negative balances (customers who owe money)
-    outstanding_balance = sum(c.balance for c in tenant_query(Customer).filter(Customer.balance < 0).all())
     subscriptions_breakdown_query = db.session.query(
         SubscriptionPlan.name,
         func.count(Customer.id).label('customer_count')
