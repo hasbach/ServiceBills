@@ -19050,6 +19050,9 @@ def serve(path):
             response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
             response.headers['Pragma'] = 'no-cache'
             response.headers['Expires'] = '0'
+        elif path.startswith('static/'):
+            # CRA puts its content-hashed build assets under static/.
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
         return response
     elif path.startswith('uploads/'):
         return send_from_directory('.', path)
