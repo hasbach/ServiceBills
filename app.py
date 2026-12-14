@@ -5217,22 +5217,24 @@ def recalculate_estimated_profit(tenant_id):
     try:
         customers = Customer.query.filter_by(
             tenant_id=tenant_id, is_subscription_active=True
-        ).options(db.joinedload(Customer.subscription_plan)).all()
+        ).with_entities(
+            Customer.discount, Customer.cost_override,
+            SubscriptionPlan.price, SubscriptionPlan.cost, SubscriptionPlan.billing_cycle,
+        ).outerjoin(SubscriptionPlan, Customer.subscription_plan_id == SubscriptionPlan.id).all()
 
         estimated_income = 0.0
         estimated_cost = 0.0
 
-        for customer in customers:
-            plan = customer.subscription_plan
-            if not plan:
+        for discount, cost_override, price, cost, billing_cycle in customers:
+            if billing_cycle is None:
                 continue
 
-            effective_price = max(0.0, plan.price - (customer.discount or 0.0))
-            effective_cost = customer.cost_override if customer.cost_override is not None else plan.cost
+            effective_price = max(0.0, price - (discount or 0.0))
+            effective_cost = cost_override if cost_override is not None else cost
 
-            if plan.billing_cycle == 'monthly':
+            if billing_cycle == 'monthly':
                 factor = 1.0
-            elif plan.billing_cycle == 'yearly':
+            elif billing_cycle == 'yearly':
                 factor = 1.0 / 12
             else:
                 continue  # Unrecognized cycle: skip, matches generate_missing_payments
@@ -6994,6 +6996,8 @@ def update_customer(customer_id):
         if not customer:
             return jsonify({'message': 'Customer not found!'}), 404
 
+        estimate_fields = ('subscription_plan_id', 'discount', 'cost_override', 'is_subscription_active')
+        previous_estimate_values = tuple(getattr(customer, field) for field in estimate_fields)
         data = request.json
         if _is_cashier_only() and 'balance' in (data or {}):
             return jsonify({'error': 'Your role cannot change the account balance.'}), 403
@@ -7174,7 +7178,9 @@ def update_customer(customer_id):
             customer.notes = _clean_customer_notes(data['notes'])
         
         db.session.commit()
-        recalculate_estimated_profit(customer.tenant_id)
+        if any(getattr(customer, field) != previous
+               for field, previous in zip(estimate_fields, previous_estimate_values)):
+            recalculate_estimated_profit(customer.tenant_id)
 
         return jsonify({
             'message': 'Customer updated successfully!',
@@ -8065,7 +8071,9 @@ def get_unpaid_payments():
 @admin_or_finance_required()
 def customer_whish_payments_report():
     has_links = modules.is_enabled(db.session.get(Tenant, current_tenant_id()), 'whish_payments')
-    query = tenant_query(CustomerPaymentLink).join(Customer)
+    query = tenant_query(CustomerPaymentLink).join(Customer).options(
+        db.contains_eager(CustomerPaymentLink.customer)
+    )
     status = request.args.get('status')
     start_date_str = request.args.get('start_date')
     end_date_str = request.args.get('end_date')
@@ -11605,7 +11613,12 @@ def get_support_tickets():
     status = request.args.get('status')
     priority = request.args.get('priority')
     
-    query = tenant_query(SupportTicket).join(Customer).options(db.joinedload(SupportTicket.logs).joinedload(TicketLog.user))
+    query = tenant_query(SupportTicket).join(Customer).options(
+        db.selectinload(SupportTicket.customer),
+        db.joinedload(SupportTicket.logs).joinedload(TicketLog.user),
+        db.joinedload(SupportTicket.in_progress_by),
+        db.joinedload(SupportTicket.resolved_by),
+    )
     if status:
         query = query.filter_by(status=status)
     if priority:
@@ -13372,29 +13385,21 @@ def get_active_subscriptions_by_plan():
     Get count of active subscriptions grouped by subscription plan
     """
     try:
-        # Get all active customers and group them manually
-        active_customers = tenant_query(Customer).filter_by(is_subscription_active=True).options(
-            db.joinedload(Customer.subscription_plan)
-        ).all()
+        # Keep the order in which labels first appear in customer ID order.
+        plan_groups = (
+            tenant_query(Customer).filter_by(is_subscription_active=True)
+            .with_entities(SubscriptionPlan.name, SubscriptionPlan.price, func.count(Customer.id))
+            .outerjoin(SubscriptionPlan, Customer.subscription_plan_id == SubscriptionPlan.id)
+            .group_by(SubscriptionPlan.name, SubscriptionPlan.price)
+            .order_by(func.min(Customer.id))
+            .all()
+        )
 
-        # Dictionary to store plan counts with price info
+        # Distinct groups can still produce the same formatted label.
         plan_counts = {}
-
-        for customer in active_customers:
-            plan = customer.subscription_plan
-            if plan:
-                # Create a unique key with plan name and price
-                plan_key = f"{plan.name} - ${plan.price}"
-                if plan_key in plan_counts:
-                    plan_counts[plan_key] += 1
-                else:
-                    plan_counts[plan_key] = 1
-            else:
-                # Handle customers with no plan
-                if 'No Plan - $0' in plan_counts:
-                    plan_counts['No Plan - $0'] += 1
-                else:
-                    plan_counts['No Plan - $0'] = 1
+        for name, price, count in plan_groups:
+            plan_key = f"{name} - ${price}" if name is not None else 'No Plan - $0'
+            plan_counts[plan_key] = plan_counts.get(plan_key, 0) + count
         
         # Convert to the expected format
         result = []
@@ -14697,12 +14702,27 @@ def get_customer_form_options():
 @admin_or_finance_required()
 def get_resellers():
     resellers = tenant_query(Reseller).all()
+    customers_by_reseller = _customer_ids_by_parent(Customer.reseller_id, [r.id for r in resellers])
     result = []
     for r in resellers:
         data = r.to_dict()
-        data['customers'] = [c.id for c in r.customers]
+        data['customers'] = customers_by_reseller.get(r.id, [])
         result.append(data)
     return jsonify(result), 200
+
+
+def _customer_ids_by_parent(parent_column, parent_ids):
+    customers_by_parent = {}
+    if parent_ids:
+        # Parent IDs already come from the tenant-scoped listing. Match the
+        # relationship's foreign-key lookup, including legacy assignments.
+        rows = db.session.query(parent_column, Customer.id).filter(
+            parent_column.in_(parent_ids)
+        ).order_by(Customer.id)
+        for parent_id, customer_id in rows:
+            customers_by_parent.setdefault(parent_id, []).append(customer_id)
+    return customers_by_parent
+
 
 @app.route('/api/resellers', methods=['POST'])
 @jwt_required()
@@ -14870,10 +14890,11 @@ def collect_reseller_payment(reseller_id):
 @require_module('upstream_sync')
 def get_upstream_providers():
     providers = tenant_query(UpstreamProvider).order_by(UpstreamProvider.name).all()
+    customers_by_provider = _customer_ids_by_parent(Customer.upstream_provider_id, [p.id for p in providers])
     result = []
     for p in providers:
         data = p.to_dict()
-        data['customers'] = [c.id for c in p.customers]
+        data['customers'] = customers_by_provider.get(p.id, [])
         result.append(data)
     return jsonify(result), 200
 
