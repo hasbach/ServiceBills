@@ -15,6 +15,7 @@ import secrets
 import time
 from datetime import datetime, timedelta
 import requests
+from sqlalchemy.orm import defer
 from flask import request, jsonify, current_app
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
 
@@ -619,7 +620,7 @@ def network_diagnostic(appmod, tenant_id, customer_id, wait_seconds=3.5):
 
     # 2. Check for recent completed job in last 5 minutes to return immediately
     recent_cutoff = now - timedelta(minutes=5)
-    recent_candidates = appmod.NetworkAgentJob.query.filter(
+    recent_candidates = appmod.NetworkAgentJob.query.options(defer(appmod.NetworkAgentJob.result)).filter(
         appmod.NetworkAgentJob.tenant_id == tenant_id,
         appmod.NetworkAgentJob.device_id == device.id,
         appmod.NetworkAgentJob.operation == operation,
@@ -657,14 +658,18 @@ def network_diagnostic(appmod, tenant_id, customer_id, wait_seconds=3.5):
         }
 
     # 3. Create NetworkAgentJob
-    job = appmod.NetworkAgentJob(
-        tenant_id=tenant_id,
-        device_id=device.id,
-        operation=operation,
-        params=params,
-        status='pending'
-    )
-    appmod.db.session.add(job)
+    job = appmod.find_outstanding_job(
+        tenant_id, device.id, operation,
+        lambda p: p.get('pppoe_username') == params.get('pppoe_username'))
+    if job is None:
+        job = appmod.NetworkAgentJob(
+            tenant_id=tenant_id,
+            device_id=device.id,
+            operation=operation,
+            params=params,
+            status='pending'
+        )
+        appmod.db.session.add(job)
     appmod.db.session.commit()
 
     # 4. Short-poll waiting for the on-premise agent to claim and complete the job.
@@ -744,14 +749,18 @@ def network_diagnostic(appmod, tenant_id, customer_id, wait_seconds=3.5):
                 # ElevenLabs has already given up on the tool call.
                 cpe_budget = overall_deadline - time.time()
                 if cpe_budget >= 1.5:
-                    cpe_job = appmod.NetworkAgentJob(
-                        tenant_id=tenant_id,
-                        device_id=device.id,
-                        operation='cpe_locations',
-                        params={},
-                        status='pending'
-                    )
-                    appmod.db.session.add(cpe_job)
+                    cpe_job = appmod.find_outstanding_job(
+                        tenant_id, device.id, 'cpe_locations',
+                        lambda p: p.get('pppoe_username') is None)
+                    if cpe_job is None:
+                        cpe_job = appmod.NetworkAgentJob(
+                            tenant_id=tenant_id,
+                            device_id=device.id,
+                            operation='cpe_locations',
+                            params={},
+                            status='pending'
+                        )
+                        appmod.db.session.add(cpe_job)
                     appmod.db.session.commit()
 
                     cpe_deadline = time.time() + cpe_budget

@@ -89,6 +89,67 @@ def test_agent_mode_creates_a_pending_job_and_returns_its_id(app, client):
         assert job.operation == "olt_status"
 
 
+def test_refresh_reuses_live_job_and_replaces_stale_job(app, client):
+    hdr = make_tenant(client, "Dedupe", "dedupe_admin")
+    set_mode(app, "Dedupe", "agent")
+    device_id = make_device(app, "Dedupe")
+    make_online_agent(app, "Dedupe")
+    url = f"/api/network-tree/olt/{device_id}/refresh"
+    first = client.post(url, headers=hdr).get_json()
+    second = client.post(url, headers=hdr).get_json()
+    assert first["job_id"] == second["job_id"]
+    with app.app_context():
+        job = appmod.db.session.get(appmod.NetworkAgentJob, first["job_id"])
+        job.status = 'claimed'
+        job.claimed_at = datetime.utcnow()
+        appmod.db.session.commit()
+    assert client.post(url, headers=hdr).get_json()["job_id"] == first["job_id"]
+    with app.app_context():
+        job = appmod.db.session.get(appmod.NetworkAgentJob, first["job_id"])
+        job.status = 'pending'
+        job.created_at = datetime.utcnow() - timedelta(seconds=appmod.JOB_CLAIM_TIMEOUT_SECONDS + 1)
+        appmod.db.session.commit()
+    replacement = client.post(url, headers=hdr).get_json()
+    assert replacement["job_id"] != first["job_id"]
+    with app.app_context():
+        assert appmod.db.session.get(appmod.NetworkAgentJob, first["job_id"]).status == 'expired'
+
+
+def test_outstanding_job_matches_tenant_operation_and_pppoe(app, client):
+    make_tenant(client, "Scoped jobs", "scoped_jobs_admin")
+    device_id = make_device(app, "Scoped jobs")
+    with app.app_context():
+        tenant_id = _tenant("Scoped jobs").id
+        first = appmod.NetworkAgentJob(
+            tenant_id=tenant_id, device_id=device_id, operation='secret_status',
+            params={'pppoe_username': 'other'}, status='pending')
+        wanted = appmod.NetworkAgentJob(
+            tenant_id=tenant_id, device_id=device_id, operation='secret_status',
+            params={'pppoe_username': 'wanted'}, status='pending')
+        appmod.db.session.add_all([first, wanted])
+        appmod.db.session.commit()
+        match = lambda p: p.get('pppoe_username') == 'wanted'
+        assert appmod.find_outstanding_job(tenant_id, device_id, 'secret_status', match).id == wanted.id
+        assert appmod.find_outstanding_job(tenant_id + 1, device_id, 'secret_status', match) is None
+        assert appmod.find_outstanding_job(tenant_id, device_id, 'olt_status', match) is None
+
+
+def test_client_locate_does_not_reuse_scheduled_job(app, client):
+    hdr = make_tenant(client, "Scheduled dedupe", "scheduled_dedupe_admin")
+    set_mode(app, "Scheduled dedupe", "agent")
+    device_id = make_device(app, "Scheduled dedupe")
+    make_online_agent(app, "Scheduled dedupe")
+    with app.app_context():
+        device = appmod.db.session.get(appmod.NetworkDevice, device_id)
+        scheduled, error = appmod._create_scheduled_device_job(device, 'cpe_locations')
+        assert error is None
+        scheduled_id = scheduled.id
+    url = f"/api/network-tree/olt/{device_id}/locate-customers"
+    first = client.post(url, headers=hdr).get_json()
+    assert first['job_id'] != scheduled_id
+    assert client.post(url, headers=hdr).get_json()['job_id'] == first['job_id']
+
+
 def test_direct_mode_returns_an_already_completed_job(app, client, monkeypatch):
     """Direct mode must give the frontend the SAME shape, so the UI has one
     code path -- the job simply arrives already done.
