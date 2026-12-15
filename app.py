@@ -5317,13 +5317,9 @@ def _run_scheduled_job(job_name, fn):
     stuck behind the other side's transaction. Moving to one-shot, externally
     triggered invocations (see the HTTP route below) removes most of those
     overlap windows, but not all: a retried or manually-repeated trigger for
-    the *same* job is an independent process that can still genuinely
-    overlap a still-running previous one, so the advisory lock stays as the
-    actual correctness guarantee. It's session-scoped, so a killed/crashed
-    process (including
-    this function raising before its own cleanup runs) can never leave it
-    stuck held -- the lock is released the moment that process's DB
-    connection closes, which happens no later than process exit either way.
+    the *same* job can overlap a previous invocation. The session-level
+    advisory lock must stay on one Postgres backend until explicit unlock,
+    even as the job commits and returns ORM connections to the pool.
 
     SQLite (tests, and local dev without a Postgres DATABASE_URL) has no
     advisory locks, and a single-process SQLite setup can't have this race
@@ -5331,37 +5327,45 @@ def _run_scheduled_job(job_name, fn):
     """
     with app.app_context():
         is_postgres = db.engine.dialect.name == 'postgresql'
-        lock_key = None
-        if is_postgres:
-            import zlib
-            lock_key = zlib.crc32(job_name.encode()) & 0x7fffffff
-            got_lock = db.session.execute(
-                db.text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}
-            ).scalar()
-            if not got_lock:
-                logging.info(f"Scheduled job '{job_name}' is already running in another "
-                             f"process; skipping this fire.")
-                return
-
-        try:
-            run = ScheduledJobRun(job_name=job_name, status='running', started_at=datetime.utcnow())
-            db.session.add(run)
-            db.session.commit()
-            try:
-                fn()
-                run.status = 'success'
-            except Exception as e:
-                db.session.rollback()
-                run = db.session.get(ScheduledJobRun, run.id)
-                run.status = 'failed'
-                run.error = str(e)[:2000]
-                logging.error(f"Scheduled job '{job_name}' failed: {e}")
-            run.finished_at = datetime.utcnow()
-            db.session.commit()
-        finally:
+        with (db.engine.connect() if is_postgres else contextlib.nullcontext()) as lock_conn:
             if is_postgres:
-                db.session.execute(db.text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                import zlib
+                lock_key = zlib.crc32(job_name.encode()) & 0x7fffffff
+                got_lock = lock_conn.execute(
+                    db.text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}
+                ).scalar()
+                if not got_lock:
+                    logging.info(f"Scheduled job '{job_name}' is already running in another "
+                                 f"process; skipping this fire.")
+                    return
+
+            try:
+                if is_postgres:
+                    # End the transaction without releasing the session-level lock.
+                    lock_conn.commit()
+                run = ScheduledJobRun(job_name=job_name, status='running', started_at=datetime.utcnow())
+                db.session.add(run)
                 db.session.commit()
+                try:
+                    fn()
+                    run.status = 'success'
+                except Exception as e:
+                    db.session.rollback()
+                    run = db.session.get(ScheduledJobRun, run.id)
+                    run.status = 'failed'
+                    run.error = str(e)[:2000]
+                    logging.error(f"Scheduled job '{job_name}' failed: {e}")
+                run.finished_at = datetime.utcnow()
+                db.session.commit()
+            finally:
+                if is_postgres:
+                    try:
+                        lock_conn.execute(db.text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                        lock_conn.commit()
+                    except Exception:
+                        # Pool rollback alone cannot release a session-level lock.
+                        lock_conn.invalidate()
+                        raise
         _prune_scheduled_job_runs()
 
 
