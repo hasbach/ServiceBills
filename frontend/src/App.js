@@ -33,7 +33,7 @@ import {
     SmartToy as SmartToyIcon,
 } from '@mui/icons-material';
 import { filterNavItems } from './utils/navFilter.js';
-import { AppContextProvider, useAppContext, apiService } from './context/AppContext.js';
+import { AppContextProvider, useAppContext, useSnackbarContext, apiService } from './context/AppContext.js';
 import DashboardView from './components/DashboardView.js';
 import SubscriptionsView from './components/SubscriptionsView.js';
 import PaymentsView from './components/PaymentsView.js';
@@ -367,7 +367,7 @@ const MainApp = ({
 
 
 // This component now decides whether to show the Login/Register screens or the MainApp
-const AppContent = () => {
+export const AppContent = () => {
     const { isAuthenticated, setSnackbar, user, systemInfo, systemInfoLoaded } = useAppContext();
     const location = useLocation();
     const isSuperadmin = (user?.role || '') === 'superadmin';
@@ -456,18 +456,9 @@ const AppContent = () => {
         }
     }, [setSnackbar]);
 
-    // Debounced search query
-    const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
-
-    useEffect(() => {
-        const timerId = setTimeout(() => {
-            setDebouncedSearchQuery(searchQuery);
-        }, 500);
-        return () => clearTimeout(timerId);
-    }, [searchQuery]);
-
+    // The search input already debounces changes by 500 ms.
     customerQueryRef.current = {
-        page: currentPage, perPage: itemsPerPage, search: debouncedSearchQuery,
+        page: currentPage, perPage: itemsPerPage, search: searchQuery,
         sortBy: customerSortBy, resellerId: customerResellerId, status: customerStatus,
         expiryDay: customerExpiryDay,
     };
@@ -479,7 +470,7 @@ const AppContent = () => {
         if (isAuthenticated && !isSuperadmin) {
             refetchCustomers();
         }
-    }, [currentPage, itemsPerPage, debouncedSearchQuery, customerSortBy, customerResellerId, customerStatus, customerExpiryDay, isAuthenticated, isSuperadmin, refetchCustomers]);
+    }, [currentPage, itemsPerPage, searchQuery, customerSortBy, customerResellerId, customerStatus, customerExpiryDay, isAuthenticated, isSuperadmin, refetchCustomers]);
 
     useEffect(() => {
         if (isAuthenticated && !isSuperadmin) {
@@ -604,7 +595,7 @@ function ThemedApp() {
             <ErrorBoundary>
                 <BrowserRouter>
                     <AppContextProvider>
-                        <AppContentWrapper />
+                        <AppContentWrapper><AppContent /></AppContentWrapper>
                     </AppContextProvider>
                 </BrowserRouter>
             </ErrorBoundary>
@@ -613,8 +604,8 @@ function ThemedApp() {
 }
 
 // A new wrapper component to handle the snackbar logic
-const AppContentWrapper = () => {
-    const { snackbar, setSnackbar } = useAppContext();
+export const AppContentWrapper = ({ children }) => {
+    const { snackbar, setSnackbar } = useSnackbarContext();
 
     const handleCloseSnackbar = (event, reason) => {
         if (reason === 'clickaway') {
@@ -625,7 +616,7 @@ const AppContentWrapper = () => {
 
     return (
         <>
-            <AppContent />
+            {children}
             <Snackbar open={snackbar.open} autoHideDuration={6000} onClose={handleCloseSnackbar}>
                 <Alert onClose={handleCloseSnackbar} severity={snackbar.severity} sx={{ width: '100%' }}>
                     {snackbar.message}
