@@ -746,5 +746,23 @@ def test_the_cap_falls_back_on_an_infinite_toml_value():
     assert agent.parse_config(raw)["max_suspends_per_hour"] == 5
 
 
-def test_the_agent_reports_the_write_capable_version():
-    assert agent.AGENT_VERSION == "1.3.0"
+def test_the_agent_reports_the_inventory_reuse_version():
+    assert agent.AGENT_VERSION == "1.4.0"
+
+
+def test_agent_reuses_inventory_across_jobs_and_reports_online(monkeypatch):
+    from unittest.mock import Mock
+
+    row = {"pon_port": "PON1", "onu_id": "EPON0/1:2",
+           "mac_address": "b4:64:15:3f:c1:94"}
+    status = Mock(return_value=(True, [row]))
+    monkeypatch.setattr(agent.vsol_olt, "get_olt_status", status)
+    monkeypatch.setattr(agent.vsol_olt, "_walk_fdb_ports",
+                        lambda *args: {"aa:bb:cc:00:00:01": 26})
+    monkeypatch.setattr(agent.vsol_olt, "_walk_if_names",
+                        lambda *args: {26: "EPON01ONU2 MoussaGhadir"})
+    assert agent.execute_job(job(), CONFIG)[0]
+    ok, result, error, state = agent.execute_job(job(operation="cpe_locations"), CONFIG)
+    assert ok and error is None and state == "online"
+    assert result["aa:bb:cc:00:00:01"]["onu_mac"] == row["mac_address"]
+    status.assert_called_once()

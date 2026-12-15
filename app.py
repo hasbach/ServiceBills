@@ -5538,6 +5538,7 @@ _UPSTREAM_SYNC_ACQUIRE_TIMEOUT_SECONDS = 30
 _OLT_CHECK_CONCURRENCY_LIMIT = 1
 _olt_check_semaphore = threading.Semaphore(_OLT_CHECK_CONCURRENCY_LIMIT)
 _OLT_CHECK_ACQUIRE_TIMEOUT_SECONDS = 30
+_onu_inventory = vsol_olt.OnuInventoryCache()
 
 
 def _get_olt_status_core(device, block=True, timeout=None):
@@ -5547,23 +5548,18 @@ def _get_olt_status_core(device, block=True, timeout=None):
     if not acquired:
         return False, 'Too many OLT checks already in progress -- try again shortly.'
     try:
-        return vsol_olt.get_olt_status(device)
+        return _onu_inventory.refresh(device)
     finally:
         _olt_check_semaphore.release()
 
 
 def _get_cpe_locations_core(device, block=True, timeout=None):
-    """The CPE-location walk, gated by the same semaphore as
-    _get_olt_status_core -- vsol_olt.get_cpe_locations performs its own
-    get_olt_status walk plus two more SNMP walks against the same OLT, so it
-    must be serialized against the plain status walk too, not just against
-    itself. Returns (ok, result) in the same shape as
-    vsol_olt.get_cpe_locations."""
+    """Serialize FDB and ifName walks with status checks even on a cache hit."""
     acquired = _olt_check_semaphore.acquire(blocking=block, timeout=timeout)
     if not acquired:
         return False, 'Too many OLT checks already in progress -- try again shortly.'
     try:
-        return vsol_olt.get_cpe_locations(device)
+        return _onu_inventory.locate(device)
     finally:
         _olt_check_semaphore.release()
 
