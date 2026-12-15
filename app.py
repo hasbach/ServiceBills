@@ -15459,6 +15459,7 @@ def _latest_results_by_device(devices):
     if not devices:
         return {}
     out = {}
+    onu_customers = None
     for device in devices:
         job = (tenant_query(NetworkAgentJob)
                .filter(NetworkAgentJob.device_id == device.id,
@@ -15473,7 +15474,9 @@ def _latest_results_by_device(devices):
             continue
         result = job.result
         if job.operation == 'olt_status' and result:
-            result = _resolve_onu_customers(result)
+            if isinstance(result, list) and onu_customers is None:
+                onu_customers = _onu_customer_map()
+            result = _resolve_onu_customers(result, onu_customers)
         elif job.operation == 'device_health':
             result = _with_interface_labels(job, {'result': result}).get('result')
         out[device.id] = {
@@ -15802,7 +15805,27 @@ def _normalize_mac(mac):
     return mac.strip().lower() if isinstance(mac, str) else ''
 
 
-def _resolve_onu_customers(onus):
+def _onu_customer_map():
+    """Project display fields once for all OLT results in this request."""
+    rows = (tenant_query(Customer).with_entities(
+        Customer.id, Customer.name, Customer.is_subscription_active,
+        Customer.onu_mac_address, Customer.onu_last_seen_at)
+        .filter(Customer.onu_mac_address.isnot(None)).all())
+    matches = {}
+    for customer in rows:
+        key = _normalize_mac(customer.onu_mac_address)
+        matches.setdefault(key, []).append({
+            'id': customer.id,
+            'name': customer.name,
+            'is_subscription_active': bool(customer.is_subscription_active),
+            'onu_mac_address': customer.onu_mac_address,
+            'onu_last_seen_at': customer.onu_last_seen_at.strftime('%Y-%m-%d %H:%M:%S')
+                if customer.onu_last_seen_at else None,
+        })
+    return matches
+
+
+def _resolve_onu_customers(onus, customer_map=None):
     """Attach the customers sitting behind each ONU, matched on MAC.
 
     Many customers can share one ONU (transparent bridges), so this is a
@@ -15830,32 +15853,7 @@ def _resolve_onu_customers(onus):
         return onus
 
     wanted = {_normalize_mac(onu.get('mac_address')) for onu in onus if isinstance(onu, dict)}
-    matches = {}
-    if wanted:
-        rows = tenant_query(Customer).filter(Customer.onu_mac_address.isnot(None)).all()
-        for customer in rows:
-            key = _normalize_mac(customer.onu_mac_address)
-            if key in wanted:
-                matches.setdefault(key, []).append({
-                    'id': customer.id,
-                    'name': customer.name,
-                    'is_subscription_active': bool(customer.is_subscription_active),
-                    # The MAC as STORED on the customer, not the normalized
-                    # lookup key and not the OLT's own spelling: showing the
-                    # stored value is what lets an operator spot a link made
-                    # against a badly formatted MAC, since the two only have
-                    # to agree after _normalize_mac.
-                    'onu_mac_address': customer.onu_mac_address,
-                    # When this customer's CPE was last confirmed present by a
-                    # locate run (see _apply_cpe_locations) -- the tree page
-                    # compares this against the OLT's newest 'cpe_locations'
-                    # job's finished_at (the device payload's lastLocateAt,
-                    # see _build_device_tree) to tell a customer located in
-                    # the most recent run from one merely remembered from an
-                    # older one.
-                    'onu_last_seen_at': customer.onu_last_seen_at.strftime('%Y-%m-%d %H:%M:%S')
-                        if customer.onu_last_seen_at else None,
-                })
+    matches = customer_map if customer_map is not None else (_onu_customer_map() if wanted else {})
     return [
         # Display keeps onu['mac_address'] exactly as reported; only the
         # lookup key is normalized. A non-dict entry is handed back verbatim,
@@ -17102,23 +17100,35 @@ def _propose_label_matches(onus, customers):
     """
     onus = [o for o in onus if isinstance(o, dict) and _normalize_mac(o.get('mac_address'))]
     candidates = []
+    exact = {}
+    normalized_customers = []
+    for customer in customers:
+        key = _normalize_label(customer.name)
+        if key:
+            exact.setdefault(key, []).append(customer)
+            normalized_customers.append((customer, key))
     for onu in onus:
         onu_key = _normalize_label(onu.get('description'))
         if not onu_key:
             continue  # unlabelled ONU -- nothing to match on
-        for customer in customers:
-            customer_key = _normalize_label(customer.name)
-            if not customer_key:
+        candidates.extend((1.0, onu, customer) for customer in exact.get(onu_key, ()))
+        if len(onu_key) < _LABEL_FUZZY_MIN_LENGTH:
+            continue
+        # Keep the original a=ONU, b=customer orientation: ratio can be
+        # asymmetric, and autojunk depends on b.
+        matcher = difflib.SequenceMatcher(None, onu_key, '')
+        for customer, customer_key in normalized_customers:
+            if onu_key == customer_key or len(customer_key) < _LABEL_FUZZY_MIN_LENGTH:
                 continue
-            if onu_key == customer_key:
-                ratio = 1.0
-            else:
-                if (len(onu_key) < _LABEL_FUZZY_MIN_LENGTH
-                        or len(customer_key) < _LABEL_FUZZY_MIN_LENGTH):
-                    continue
-                ratio = difflib.SequenceMatcher(None, onu_key, customer_key).ratio()
-                if ratio < _LABEL_MATCH_THRESHOLD:
-                    continue
+            if 2 * min(len(onu_key), len(customer_key)) / (len(onu_key) + len(customer_key)) < _LABEL_MATCH_THRESHOLD:
+                continue
+            matcher.set_seq2(customer_key)
+            if (matcher.real_quick_ratio() < _LABEL_MATCH_THRESHOLD
+                    or matcher.quick_ratio() < _LABEL_MATCH_THRESHOLD):
+                continue
+            ratio = matcher.ratio()
+            if ratio < _LABEL_MATCH_THRESHOLD:
+                continue
             candidates.append((ratio, onu, customer))
 
     candidates.sort(key=lambda row: (-row[0], row[1]['mac_address'], row[2].id))
@@ -17208,7 +17218,7 @@ def get_onu_label_matches(device_id):
     # _propose_label_matches even gets a chance to skip the entry itself.
     onus = [o for o in (job.result if isinstance(job.result, list) else [])
             if isinstance(o, dict) and _normalize_mac(o.get('mac_address')) not in linked]
-    customers = tenant_query(Customer).filter(
+    customers = tenant_query(Customer).with_entities(Customer.id, Customer.name).filter(
         Customer.onu_mac_address.is_(None)).order_by(Customer.name).all()
 
     proposals, unmatched_onus, unmatched_customers = _propose_label_matches(onus, customers)
