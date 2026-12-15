@@ -72,10 +72,10 @@ def test_auto_sync_is_noop_when_not_enabled(app, client, monkeypatch):
     customer_id = _setup_bridged_customer(client, hdr)
 
     called = {"count": 0}
-    def fake_get_status(provider, username):
+    def fake_get_status(provider, usernames):
         called["count"] += 1
-        return True, {"status": "online", "expiry": None}
-    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_status", fake_get_status)
+        return {name: (True, {"status": "online", "expiry": None}) for name in usernames}
+    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_statuses", fake_get_status)
 
     with app.app_context():
         tenant = appmod.Tenant.query.filter_by(name="Biz NoOptIn").first()
@@ -94,8 +94,10 @@ def test_auto_sync_updates_customer_when_enabled(app, client, monkeypatch):
     customer_id = _setup_bridged_customer(client, hdr)
 
     monkeypatch.setattr(
-        appmod.upstream_portal, "get_subscriber_status",
-        lambda provider, username: (True, {"status": "online", "expiry": datetime(2026, 9, 5)}),
+        appmod.upstream_portal, "get_subscriber_statuses",
+        lambda provider, usernames: {
+            name: (True, {"status": "online", "expiry": datetime(2026, 9, 5)}) for name in usernames
+        },
     )
 
     with app.app_context():
@@ -116,8 +118,8 @@ def test_auto_sync_never_touches_mikrotik_suspend(app, client, monkeypatch):
     hdr = make_tenant(client, "Biz NoSuspend", "nosuspend_admin")
     customer_id = _setup_bridged_customer(client, hdr)
     monkeypatch.setattr(
-        appmod.upstream_portal, "get_subscriber_status",
-        lambda provider, username: (True, {"status": "expired", "expiry": None}),
+        appmod.upstream_portal, "get_subscriber_statuses",
+        lambda provider, usernames: {name: (True, {"status": "expired", "expiry": None}) for name in usernames},
     )
     monkeypatch.setattr(
         appmod.mikrotik, "set_secret_enabled",
@@ -144,10 +146,10 @@ def test_auto_sync_skips_recently_synced_customer(app, client, monkeypatch):
         appmod.db.session.commit()
 
     called = {"count": 0}
-    def fake_get_status(provider, username):
+    def fake_get_status(provider, usernames):
         called["count"] += 1
-        return True, {"status": "online", "expiry": None}
-    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_status", fake_get_status)
+        return {name: (True, {"status": "online", "expiry": None}) for name in usernames}
+    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_statuses", fake_get_status)
 
     with app.app_context():
         tenant = appmod.Tenant.query.filter_by(name="Biz Fresh").first()
@@ -167,8 +169,8 @@ def test_auto_sync_includes_stale_customer(app, client, monkeypatch):
         appmod.db.session.commit()
 
     monkeypatch.setattr(
-        appmod.upstream_portal, "get_subscriber_status",
-        lambda provider, username: (True, {"status": "online", "expiry": None}),
+        appmod.upstream_portal, "get_subscriber_statuses",
+        lambda provider, usernames: {name: (True, {"status": "online", "expiry": None}) for name in usernames},
     )
 
     with app.app_context():
@@ -191,12 +193,12 @@ def test_auto_sync_one_tenant_failure_does_not_block_others(app, client, monkeyp
     cust_b = _setup_bridged_customer(client, hdr_b, name="B")
 
     call_count = {"n": 0}
-    def get_status_first_fails(provider, username):
+    def get_status_first_fails(provider, usernames):
         call_count["n"] += 1
         if call_count["n"] == 1:
             raise RuntimeError("simulated portal outage")
-        return True, {"status": "online", "expiry": None}
-    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_status", get_status_first_fails)
+        return {name: (True, {"status": "online", "expiry": None}) for name in usernames}
+    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_statuses", get_status_first_fails)
 
     with app.app_context():
         tenant_a = appmod.Tenant.query.filter_by(name="Biz Fail").first()
@@ -209,6 +211,8 @@ def test_auto_sync_one_tenant_failure_does_not_block_others(app, client, monkeyp
         appmod.auto_sync_upstream_status_for_tenant(tenant_b.id)
 
     with app.app_context():
+        assert call_count["n"] == 2
+        assert appmod.db.session.get(appmod.Customer, cust_a).upstream_last_synced_at is None
         customer_b = appmod.db.session.get(appmod.Customer, cust_b)
         assert customer_b.upstream_last_status == "online", (
             "tenant B's sync must succeed even though tenant A's raised an exception"
@@ -290,23 +294,28 @@ def test_concurrency_semaphore_returns_clear_error_when_exhausted():
 def test_auto_sync_failed_checks_end_their_transaction(app, client, monkeypatch):
     """Regression (2026-10-06): the failure `continue` skipped the commit, so a
     run of failing portal checks shared one transaction for hours and its read
-    locks blocked a deploy-time ALTER TABLE. Each check must start fresh."""
+    locks blocked a deploy-time ALTER TABLE. Each scrape must run outside a transaction."""
     hdr = make_tenant(client, "Biz Leak", "leak_admin")
-    _setup_bridged_customer(client, hdr, upstream_username="leak1", name="A")
-    _setup_bridged_customer(client, hdr, upstream_username="leak2", name="B")
-    _setup_bridged_customer(client, hdr, upstream_username="leak3", name="C")
+    ids = [_setup_bridged_customer(client, hdr, upstream_username=f"leak{i}", name=name)
+           for i, name in enumerate("ABC", 1)]
+    monkeypatch.setattr(appmod, "_UPSTREAM_AUTO_SYNC_BATCH_SIZE", 1)
 
     seen = []
-    def failing_get_status(provider, username):
-        seen.append(appmod.db.session().get_transaction())
-        return False, "portal down"
-    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_status", failing_get_status)
+    def failing_get_status(provider, usernames):
+        seen.append((usernames, appmod.db.session().in_transaction()))
+        return {name: (False, "portal down") for name in usernames}
+    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_statuses", failing_get_status)
 
     with app.app_context():
+        customers = [appmod.db.session.get(appmod.Customer, cid) for cid in ids]
+        for customer in customers[1:]:
+            customer.upstream_provider_id = customers[0].upstream_provider_id
+        appmod.db.session.commit()
         tenant = appmod.Tenant.query.filter_by(name="Biz Leak").first()
         _enable_automation(app, tenant.id)
         appmod.auto_sync_upstream_status_for_tenant(tenant.id)
         assert not appmod.db.session().in_transaction()
 
     assert len(seen) == 3
-    assert len({id(t) for t in seen}) == 3, "each customer's check must run in its own transaction"
+    assert sorted(names for names, _ in seen) == [["leak1"], ["leak2"], ["leak3"]]
+    assert not any(active for _, active in seen), "no transaction may span a portal scrape"

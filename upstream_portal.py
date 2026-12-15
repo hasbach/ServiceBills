@@ -229,3 +229,78 @@ def get_subscriber_status(provider, username):
         return False, "scrape_failed"
 
     return True, {"status": status, "expiry": expiry}
+
+
+def _read_batch_subscriber(page, provider, username):
+    # Fresh navigation prevents stale filtered rows matching the next username.
+    _goto_subscriber_list(page, provider)
+    row = _find_subscriber_row(page, username)
+    return {"status": _parse_status(row), "expiry": _parse_expiry(row)}
+
+
+def _batch_failure_reason(error):
+    if isinstance(error, LoginFailed):
+        return "auth_failed"
+    if isinstance(error, SubscriberNotFound):
+        return "not_found"
+    if isinstance(error, PlaywrightTimeoutError):
+        return "timeout"
+    return "scrape_failed"
+
+
+def get_subscriber_statuses(provider, usernames):
+    """Read a bounded batch using one browser/login; return username -> (ok, value)."""
+    usernames = list(dict.fromkeys(usernames))
+    results = {}
+    if not usernames:
+        return results
+    if not provider.portal_url or not provider.portal_username or not provider.portal_password:
+        return {username: (False, "auth_failed") for username in usernames}
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(_TIMEOUT_MS)
+                try:
+                    _login(page, provider)
+                except Exception as error:
+                    if not isinstance(error, LoginFailed) and not page.is_closed():
+                        raise
+                    if page.is_closed():
+                        page = browser.new_page()
+                        page.set_default_timeout(_TIMEOUT_MS)
+                    _login(page, provider)
+                for username in usernames:
+                    for attempt in range(2):
+                        try:
+                            if page.is_closed():
+                                raise LoginFailed("Portal page closed")
+                            results[username] = (True, _read_batch_subscriber(page, provider, username))
+                            break
+                        except Exception as error:
+                            if (isinstance(error, (PlaywrightTimeoutError, SubscriberNotFound))
+                                    and not page.is_closed()
+                                    and page.locator(LOGIN_USERNAME_SELECTOR).count()):
+                                error = LoginFailed("Portal session expired")
+                            if attempt == 0 and (isinstance(error, LoginFailed) or page.is_closed()):
+                                try:
+                                    if page.is_closed():
+                                        page = browser.new_page()
+                                        page.set_default_timeout(_TIMEOUT_MS)
+                                    _login(page, provider)
+                                except Exception as login_error:
+                                    results[username] = (False, _batch_failure_reason(login_error))
+                                    break
+                                continue
+                            logger.warning("Batch lookup failed for provider %s, username %r: %s",
+                                           provider.id, username, error)
+                            results[username] = (False, _batch_failure_reason(error))
+                            break
+            finally:
+                browser.close()
+    except Exception as error:
+        logger.warning("Batch portal failed for provider %s: %s", provider.id, error)
+        for username in usernames:
+            results.setdefault(username, (False, _batch_failure_reason(error)))
+    return results
