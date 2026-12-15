@@ -7776,6 +7776,7 @@ def get_payment_collectors():
     ])
 
 
+@app.route('/api/payments/totals', methods=['GET'])
 @app.route('/api/payments', methods=['GET'])
 @jwt_required()
 def get_payments():
@@ -7839,6 +7840,8 @@ def get_payments():
     # the reporting currency with each payment's locked rate, like the other
     # reports.
     totals = _payment_totals(query)
+    if request.path.endswith('/totals'):
+        return jsonify({'totals': totals})
 
     # Sorting payments
     sort_by = request.args.get('sort_by', 'billed_date')
@@ -7864,39 +7867,43 @@ def get_payments():
     #payments = query.all()
     pagination = query.paginate(page=page, per_page=per_page, error_out=False)
     return jsonify({
-        'payments': [{
-            'id': p.id,
-            'customer_id': p.customer_id,
-            'amount': float(p.amount),
-            'currency': p.currency,
-            'paid': p.paid,
-            'date': p.date.strftime('%Y-%m-%d'),
-            'paid_at': p.paid_at.strftime('%Y-%m-%d %H:%M:%S') if p.paid_at else None,
-            'collected': p.collected,
-            'collected_at': p.collected_at.strftime('%Y-%m-%d %H:%M:%S') if p.collected_at else None,
-            'collected_amount': float(p.collected_amount) if p.collected_amount is not None else None,
-            'collected_by': p.collected_by.username if p.collected_by else None,
-            'received_by': p.received_by.username if p.received_by else None,
-            'collected_via': p.collected_via,
-            'whish_transaction_number': p.whish_transaction_number,
-            'pre_payment': p.pre_payment,
-            'reason': p.reason,
-            'is_gratis': p.is_gratis,
-            'gratis_note': p.gratis_note,
-            'is_refund': p.is_refund,
-            'refund_reason': p.refund_reason,
-            'settled_from_credit': bool(p.settled_from_credit),
-            'reverted_at': p.reverted_at.strftime('%Y-%m-%d %H:%M:%S') if p.reverted_at else None,
-            'reverted_by': p.reverted_by.username if p.reverted_by else None,
-            'revert_reason': p.revert_reason,
-            'customer_name': p.customer.name,
-            'customer_address': p.customer.address,
-            'customer_phone': p.customer.phone
-             } for p in pagination.items],
+        'payments': [_serialize_payment(p) for p in pagination.items],
         'total': pagination.total,
         'pages': pagination.pages,
         'current_page': page,
         'totals': totals})
+
+
+def _serialize_payment(p):
+    return {
+        'id': p.id,
+        'customer_id': p.customer_id,
+        'amount': float(p.amount),
+        'currency': p.currency,
+        'paid': p.paid,
+        'date': p.date.strftime('%Y-%m-%d'),
+        'paid_at': p.paid_at.strftime('%Y-%m-%d %H:%M:%S') if p.paid_at else None,
+        'collected': p.collected,
+        'collected_at': p.collected_at.strftime('%Y-%m-%d %H:%M:%S') if p.collected_at else None,
+        'collected_amount': float(p.collected_amount) if p.collected_amount is not None else None,
+        'collected_by': p.collected_by.username if p.collected_by else None,
+        'received_by': p.received_by.username if p.received_by else None,
+        'collected_via': p.collected_via,
+        'whish_transaction_number': p.whish_transaction_number,
+        'pre_payment': p.pre_payment,
+        'reason': p.reason,
+        'is_gratis': p.is_gratis,
+        'gratis_note': p.gratis_note,
+        'is_refund': p.is_refund,
+        'refund_reason': p.refund_reason,
+        'settled_from_credit': bool(p.settled_from_credit),
+        'reverted_at': p.reverted_at.strftime('%Y-%m-%d %H:%M:%S') if p.reverted_at else None,
+        'reverted_by': p.reverted_by.username if p.reverted_by else None,
+        'revert_reason': p.revert_reason,
+        'customer_name': p.customer.name,
+        'customer_address': p.customer.address,
+        'customer_phone': p.customer.phone
+    }
 
 
 def _payment_totals(filtered_query):
@@ -8385,7 +8392,8 @@ def mark_payment_as_paid(payment_id):
             return jsonify({
                 'message': 'Payment marked as collected!',
                 'paid': payment.paid,
-                'collected': payment.collected
+                'collected': payment.collected,
+                'payment': _serialize_payment(payment)
             })
             
         # Otherwise, action is 'pay' (confirm receipt / fully paid)
@@ -8477,6 +8485,7 @@ def mark_payment_as_paid(payment_id):
 
         return jsonify({
             'message': 'Payment updated successfully!',
+            'payment': _serialize_payment(payment),
             'remaining_amount': 0.0 if payment.paid else float(payment.amount),
             'paid': payment.paid,
             'customer_new_balance': float(customer.balance),
@@ -8850,6 +8859,7 @@ def set_payment_method(payment_id):
         payment.whish_transaction_number = None
     db.session.commit()
     return jsonify({'message': 'Payment method updated.', 'payment_id': payment.id,
+                    'payment': _serialize_payment(payment),
                     'collected_via': payment.collected_via,
                     'whish_transaction_number': payment.whish_transaction_number}), 200
 
@@ -8895,6 +8905,7 @@ def mark_payment_gratis(payment_id):
 
     return jsonify({
         'message': 'Payment marked gratis — no charge recorded.',
+        'payment': _serialize_payment(payment),
         'paid': payment.paid,
         'is_gratis': payment.is_gratis,
         'customer_new_balance': float(customer.balance),
