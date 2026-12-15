@@ -6713,6 +6713,16 @@ def get_customers():
         return jsonify({'error': str(e)}), 400
     
 
+@app.route('/api/customers/options', methods=['GET'])
+@jwt_required()
+def get_customer_options():
+    rows = (tenant_query(Customer)
+            .with_entities(Customer.id, Customer.name, Customer.phone)
+            .order_by(Customer.name, Customer.id)
+            .all())
+    return jsonify([{'id': row.id, 'name': row.name, 'phone': row.phone} for row in rows])
+
+
 @app.route('/api/customers/<int:customer_id>', methods=['GET'])
 @jwt_required()
 def get_customer_detail(customer_id):

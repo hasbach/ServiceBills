@@ -91,13 +91,11 @@ const ServiceManagementView = () => {
   const fetchAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [cRes, sRes, tRes, oRes] = await Promise.all([
-        apiService.fetchCustomers(),
+      const [sRes, tRes, oRes] = await Promise.all([
         apiService.fetchServiceStatuses(),
         apiService.fetchSupportTickets(),
         apiService.fetchServiceOutages(),
       ]);
-      setCustomers(cRes.customers || []);
       setServiceStatuses(Array.isArray(sRes.data) ? sRes.data : []);
       const td = tRes.data;
       setTickets(Array.isArray(td?.tickets) ? td.tickets : Array.isArray(td) ? td : []);
@@ -110,6 +108,16 @@ const ServiceManagementView = () => {
   }, [apiService]);
 
   useEffect(() => { fetchAll(); }, [fetchAll]);
+
+  const fetchCustomerOptions = useCallback(async () => {
+    try {
+      setCustomers(await apiService.fetchCustomerOptions());
+    } catch (e) {
+      console.error('Error loading customer options:', e);
+    }
+  }, [apiService]);
+
+  useEffect(() => { fetchCustomerOptions(); }, [fetchCustomerOptions]);
 
   useEffect(() => {
     // Check if push is already subscribed
@@ -292,7 +300,7 @@ const ServiceManagementView = () => {
       <Paper elevation={0} sx={sectionPaper}>
         <SectionHeader icon={<PeopleIcon />} title="Service Status" count={serviceStatuses.length}
           color={theme.palette.primary.main}
-          action={<Button startIcon={<RefreshIcon />} onClick={fetchAll} size="small" variant="outlined" sx={{ borderRadius: '10px', textTransform: 'none' }}>Refresh</Button>}
+          action={<Button startIcon={<RefreshIcon />} onClick={() => { fetchAll(); fetchCustomerOptions(); }} size="small" variant="outlined" sx={{ borderRadius: '10px', textTransform: 'none' }}>Refresh</Button>}
         />
         {serviceStatuses.length === 0 ? (
           <Typography color="text.secondary" sx={{ textAlign: 'center', py: 4 }}>No service statuses recorded yet.</Typography>
