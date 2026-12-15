@@ -237,3 +237,82 @@ def test_ai_crash_mid_flush_rolls_back_before_after_ai_reply(app, client, env, m
         scheduled[0]()  # must not raise PendingRollbackError
     with app.app_context():
         assert _conv(app, env["tid"]).attention_reason == "ai_failed"
+
+
+@pytest.mark.parametrize("transcript", ["voice transcript", None])
+def test_voice_ai_transcription_text_and_fallback(app, client, env, monkeypatch, transcript):
+    monkeypatch.setattr(cs_agent_tools, "handle_whatsapp_audio_transcription",
+                        lambda *a, **kw: transcript)
+    _send(client, {"from": "96170123456", "id": "wamid.VF", "type": "audio",
+                   "audio": {"id": "MEDIA_VF"}})
+    with app.app_context():
+        msg = appmod.WhatsAppMessage.query.filter_by(wa_message_id="wamid.VF").one()
+        assert msg.transcript == transcript
+        expected = f"[رسالة صوتية]: {transcript}" if transcript else "[AUDIO message received]"
+    assert env["ai_calls"][0]["incoming_text"] == expected
+
+
+def test_voice_ticket_keeps_transcript(app, client, env, monkeypatch):
+    seed_customer(client, env["hdr"], "70123456")
+    with app.app_context():
+        appmod.db.session.add(appmod.CSAgentSettings(tenant_id=env["tid"], is_active=False))
+        appmod.db.session.commit()
+    monkeypatch.setattr(cs_agent_tools, "handle_whatsapp_audio_transcription",
+                        lambda *a, **kw: "ticket transcript")
+    _send(client, {"from": "96170123456", "id": "wamid.VT", "type": "audio",
+                   "audio": {"id": "MEDIA_VT"}})
+    with app.app_context():
+        ticket = appmod.SupportTicket.query.filter_by(tenant_id=env["tid"]).one()
+        assert "Incoming WhatsApp message:\n\n[رسالة صوتية]: ticket transcript\n\n" in ticket.description
+    assert env["ai_calls"] == []
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_webhook_defers_network_work_until_background_runs(app, client, env, monkeypatch, active):
+    # Queue tasks without running them: any inline STT/Graph call fails immediately.
+    queued = []
+    monkeypatch.setattr(wi, "run_background",
+                        lambda app, fn, pool=None: queued.append(fn))
+    def unexpected(*args, **kwargs):
+        pytest.fail("network work ran inside the webhook")
+    monkeypatch.setattr(cs_agent_tools, "handle_whatsapp_audio_transcription", unexpected)
+    monkeypatch.setattr(appmod.requests, "post", unexpected)
+    with app.app_context():
+        settings = appmod.WhatsAppSettings.query.filter_by(tenant_id=env["tid"]).one()
+        settings.auto_reply_message = "same canned text"
+        appmod.db.session.add(appmod.CSAgentSettings(tenant_id=env["tid"], is_active=active))
+        appmod.db.session.commit()
+    message = {"from": "96170123456", "id": "wamid.DEFER", "type": "audio",
+               "audio": {"id": "MEDIA_DEFER"}} if active else {
+                   "from": "96170123456", "id": "wamid.DEFER", "type": "text", "text": {"body": "hi"}}
+    assert _send(client, message).status_code == 200
+    assert env["ai_calls"] == []
+    monkeypatch.setattr(cs_agent_tools, "handle_whatsapp_audio_transcription",
+                        lambda *a, **kw: "deferred transcript")
+    monkeypatch.setattr(appmod.requests, "post", lambda *a, **kw: FakeResponse())
+    # Execute after request teardown, in a fresh application context.
+    for task in queued:
+        with app.app_context():
+            task()
+    if active:
+        assert env["ai_calls"][0]["incoming_text"] == "[رسالة صوتية]: deferred transcript"
+    else:
+        with app.app_context():
+            msg = appmod.WhatsAppMessage.query.filter_by(sender="system").one()
+            settings = appmod.WhatsAppSettings.query.filter_by(tenant_id=env["tid"]).one()
+            assert msg.text == settings.auto_reply_message
+            assert msg.wa_message_id == "wamid.OUT1"
+
+
+def test_outbound_does_not_regress_conversation_preview(app, client, env, monkeypatch):
+    from datetime import datetime, timedelta
+    with app.app_context():
+        conv = wi.upsert_conversation(appmod, env["tid"], "96170123456")
+        now = datetime.utcnow()
+        conv.last_message_at = now + timedelta(seconds=1)
+        conv.last_message_preview = "newer inbound"
+        monkeypatch.setattr(wi, "_now", lambda: now)
+        wi.record_outbound(appmod, conv, sender="system", msg_type="text", text="canned")
+        appmod.db.session.commit()
+        assert conv.last_message_at == now + timedelta(seconds=1)
+        assert conv.last_message_preview == "newer inbound"

@@ -240,8 +240,9 @@ def record_outbound(appmod, conv, *, sender, msg_type, text=None, transcript=Non
         error_code=(str(error_code)[:20] if error_code else None),
         error_message=(str(error_message)[:300] if error_message else None), created_at=now)
     appmod.db.session.add(msg)
-    conv.last_message_at = now
-    conv.last_message_preview = preview_for(msg_type, text, reaction_emoji)
+    if conv.last_message_at is None or now >= conv.last_message_at:
+        conv.last_message_at = now
+        conv.last_message_preview = preview_for(msg_type, text, reaction_emoji)
     appmod.db.session.flush()
     return msg
 
