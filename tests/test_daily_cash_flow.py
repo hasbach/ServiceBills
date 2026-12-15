@@ -286,3 +286,114 @@ def test_reverted_and_not_repaid_stays_out(app, client):
 
     rng = _today_range()
     assert _flow(client, a, rng)["cash_in"]["total"] == 0
+
+
+def test_lean_history_matches_full_rows_over_90_days(app, client, monkeypatch):
+    import random
+    import app as cash
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from app import (CashEntry, AccountTransfer, DayClose, Reseller, ResellerPayment,
+                     Employee, SalaryPayment)
+
+    rng = random.Random(804)
+    hdr = make_tenant(client, 'History', 'lean_history')
+    tid = _tenant_id('lean_history')
+    plan = _make_plan(client, hdr, price=45)
+    cust = _make_customer(client, hdr, plan)
+    start = D - timedelta(days=89)
+    assert client.put('/api/reports/cash-opening', headers=hdr,
+                      json={'date': start.date().isoformat(), 'amount': 100}).status_code == 200
+    with flask_app.app_context():
+        cat = _cat(tid)
+        reseller = Reseller(tenant_id=tid, name='R', phone='1', type='type1')
+        supplier = Supplier(tenant_id=tid, name='S')
+        provider = UpstreamProvider(tenant_id=tid, name='U')
+        employee = Employee(tenant_id=tid, name='E')
+        db.session.add_all([reseller, supplier, provider, employee])
+        db.session.flush()
+        for offset in range(90):
+            date = start + timedelta(days=offset)
+            # Includes calendar midnights and instants around Beirut midnight.
+            when = date + timedelta(hours=rng.choice([0, 20, 21, 22, 23]),
+                                    minutes=rng.choice([0, 1, 59]))
+            via = rng.choice([None, 'cash', 'whish', 'whish_transfer'])
+            db.session.add_all([
+                Payment(tenant_id=tid, customer_id=cust, amount=rng.randint(1, 100),
+                        currency='USD', fx_rate_to_reporting=1.25, paid=True,
+                        paid_at=when, pre_payment=True, collected_via=via,
+                        is_refund=rng.choice([True, False])),
+                Expense(tenant_id=tid, category_id=cat.id, amount=rng.randint(1, 40),
+                        date=when, paid_via=via, description='History'),
+                ResellerPayment(tenant_id=tid, reseller_id=reseller.id, amount=12.3456,
+                                type=rng.choice(['payment_received', 'credit_added']),
+                                date=when, paid_via=via),
+                SupplierPayment(tenant_id=tid, supplier_id=supplier.id, amount=4.5678,
+                                payment_date=when, paid_via=via),
+                SalaryPayment(tenant_id=tid, employee_id=employee.id, amount=6.7891,
+                              payment_date=when),
+                UpstreamProviderPayment(tenant_id=tid, upstream_provider_id=provider.id,
+                                        amount=8.9012, date=when, paid_via=via,
+                                        type=rng.choice(['balance_topup', 'renewal_cost'])),
+                CashEntry(tenant_id=tid, account='cash', amount=3.125,
+                          date=when, reason='History'),
+                AccountTransfer(tenant_id=tid, from_account='cash', to_account='whish',
+                                amount=7.125, date=when),
+            ])
+            if offset % 10 == 0:
+                db.session.add(DayClose(tenant_id=tid, day=date.date(),
+                                        expected_cash=100, counted_cash=98.1234,
+                                        expected_whish=50, counted_whish=51.4321))
+        db.session.commit()
+
+    original = cash._cash_flow_entries
+    loaded = []
+    statements = []
+
+    def on_query(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    def on_load(session, instance):
+        loaded.append(type(instance))
+
+    def checked_entries(lo, hi, settings, *, balance_only=False):
+        if not balance_only:
+            assert hi - lo == timedelta(days=3)
+            event.listen(Session, 'loaded_as_persistent', on_load)
+            try:
+                loaded.clear()
+                result = original(lo, hi, settings)
+                # At most three raw days of nine sources plus their parents,
+                # regardless of how far the opening balance recedes.
+                assert len(loaded) <= 60
+                return result
+            finally:
+                event.remove(Session, 'loaded_as_persistent', on_load)
+        event.listen(Session, 'loaded_as_persistent', on_load)
+        event.listen(db.engine, 'before_cursor_execute', on_query)
+        try:
+            loaded.clear()
+            statements.clear()
+            lean = original(lo, hi, settings, balance_only=True)
+            assert loaded == []
+            assert len(statements) == 9
+        finally:
+            event.remove(Session, 'loaded_as_persistent', on_load)
+            event.remove(db.engine, 'before_cursor_execute', on_query)
+        full = original(lo, hi, settings)
+        def movement(row):
+            return row[0], row[1], row[3], row[4]
+        assert [movement(row) for row in lean] == [movement(row) for row in full]
+        return lean
+
+    monkeypatch.setattr(cash, '_cash_flow_entries', checked_entries)
+    for offset in range(90):
+        day = (start + timedelta(days=offset)).date().isoformat()
+        actual = _flow(client, hdr, _beirut_range(day))
+        # Full hydration is the historical balance oracle; compare the whole
+        # response, including rounded balances and ordered daily descriptions.
+        with monkeypatch.context() as patch:
+            def full_entries(lo, hi, settings, *, balance_only=False):
+                return original(lo, hi, settings)
+            patch.setattr(cash, '_cash_flow_entries', full_entries)
+            assert _flow(client, hdr, _beirut_range(day)) == actual
