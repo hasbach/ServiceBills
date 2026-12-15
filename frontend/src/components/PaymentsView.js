@@ -846,8 +846,8 @@ const PaymentsView = () => {
     // API Functions wrapped in useCallback for stability
     const fetchCustomersForDropdown = useCallback(async () => {
         try {
-            const response = await apiService.fetchCustomers();
-            setCustomers(response.customers || []);
+            const options = await apiService.fetchCustomerOptions();
+            setCustomers(options);
         } catch (error) {
             console.error("Error fetching customers for payments view:", error);
             setSnackbar({ open: true, message: 'Failed to load customers for payment entry.', severity: 'error' });

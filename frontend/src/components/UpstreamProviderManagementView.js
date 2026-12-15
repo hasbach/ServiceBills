@@ -47,8 +47,8 @@ const UpstreamProviderManagementView = () => {
 
     useEffect(() => {
         loadProviders();
-        apiService.fetchCustomers(1, 9999, '', 'name', '', 'all', false)
-            .then(res => setCustomers(res.customers || []))
+        apiService.fetchCustomerOptions()
+            .then(setCustomers)
             .catch(err => console.error('Failed to load customers', err));
     }, []);
 
