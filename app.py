@@ -4093,7 +4093,7 @@ def _split_bill(bill, portion, customer):
     return remainder
 
 
-def apply_customer_balance_to_unpaid_payments(customer):
+def apply_customer_balance_to_unpaid_payments(customer, *, bills=None):
     """Settle the customer's unpaid bills out of credit they already have.
 
     Customer.balance is the NET position: every path that creates an unpaid
@@ -4109,7 +4109,8 @@ def apply_customer_balance_to_unpaid_payments(customer):
     only part of it, and marks them settled_from_credit. Bills a collector is
     already holding cash for (collected, unconfirmed) are left to that
     collection. The balance itself never changes here. Caller commits."""
-    bills = _open_bills(customer)
+    if bills is None:
+        bills = _open_bills(customer)
     if not bills:
         return
     credit = float(customer.balance or 0) + sum(float(b.amount) for b in bills)
@@ -5044,6 +5045,31 @@ def generate_missing_payments(tenant_id):
         # Get all active customers
         customers = Customer.query.filter_by(tenant_id=tenant_id, is_subscription_active=True).all()
 
+        plans = {p.id: p for p in SubscriptionPlan.query.filter_by(tenant_id=tenant_id)}
+        resellers = {r.id: r for r in Reseller.query.filter_by(tenant_id=tenant_id)}
+        # Refund dates are not billing anchors, even when pre_payment is false.
+        last_bill_dates = dict(db.session.query(Payment.customer_id, func.max(Payment.date))
+                               .filter_by(tenant_id=tenant_id, pre_payment=False)
+                               .filter(Payment.is_refund.isnot(True))
+                               .group_by(Payment.customer_id).all())
+
+        # Every unpaid row blocks a duplicate date, but only actual bills
+        # participate in credit settlement (same rules as _open_bills).
+        pending_dates = set()
+        open_bills = {}
+        unpaid = (Payment.query.filter_by(tenant_id=tenant_id, paid=False)
+                  .join(Customer, Customer.id == Payment.customer_id)
+                  .filter(Customer.tenant_id == tenant_id, Customer.is_subscription_active.is_(True))
+                  .order_by(Payment.customer_id, Payment.date, Payment.id))
+        for payment in unpaid:
+            pending_dates.add((payment.customer_id, payment.date))
+            if not payment.pre_payment and not payment.is_refund:
+                open_bills.setdefault(payment.customer_id, []).append(payment)
+
+        reseller_dates = set(db.session.query(ResellerPayment.customer_id, ResellerPayment.date)
+                             .filter_by(tenant_id=tenant_id, type='credit_added')
+                             .filter(ResellerPayment.customer_id.isnot(None)))
+
         # Customers who were ever billed through a reseller (see the cursor
         # logic below for why this matters once they are independent again).
         once_reseller_billed = {cid for (cid,) in db.session.query(ResellerPayment.customer_id).filter(
@@ -5051,7 +5077,7 @@ def generate_missing_payments(tenant_id):
 
         for customer in customers:
             # Get the subscription plan for the customer
-            subscription_plan = SubscriptionPlan.query.filter_by(tenant_id=tenant_id, id=customer.subscription_plan_id).first()
+            subscription_plan = plans.get(customer.subscription_plan_id)
             if not subscription_plan:
                 continue  # Skip if subscription plan is missing
 
@@ -5086,17 +5112,7 @@ def generate_missing_payments(tenant_id):
                 else:
                     last_payment_date = customer.subscription_start_date
             else:
-                last_payment = Payment.query.filter_by(
-                    tenant_id=tenant_id,
-                    customer_id=customer.id,
-                    pre_payment=False
-                ).filter(
-                    # A refund row is dated the day the money went back, not a
-                    # billing date: anchoring on it moved the customer's cycle
-                    # to the refund day and skipped the bill in between.
-                    Payment.is_refund.isnot(True)
-                ).order_by(Payment.date.desc()).first()
-                last_payment_date = last_payment.date if last_payment else customer.subscription_start_date
+                last_payment_date = last_bill_dates.get(customer.id, customer.subscription_start_date)
                 # A customer who left a reseller has cycles that were billed
                 # to that reseller and so have no Payment row. Without this the
                 # cursor falls back to their last own bill (or the start date)
@@ -5121,6 +5137,9 @@ def generate_missing_payments(tenant_id):
 
 
             # Generate missing payments until the current date
+            bills = open_bills.get(customer.id, [])
+            existing_count = len(bills)
+            billed_dates = reseller_dates if customer.reseller_id else pending_dates
             while next_billing_date <= datetime.utcnow():
                 # Calculate amount considering discount
                 # Use subscription_plan.price directly as cost is removed
@@ -5128,13 +5147,10 @@ def generate_missing_payments(tenant_id):
                 if amount_due < 0:
                     amount_due = 0.0
 
-                already_billed = (
-                    has_pending_reseller_charge(customer.id, next_billing_date, tenant_id) if customer.reseller_id
-                    else has_pending_payment(customer.id, next_billing_date, tenant_id)
-                )
+                already_billed = (customer.id, next_billing_date) in billed_dates
                 if amount_due > 0 and not already_billed:
                     if customer.reseller_id:
-                        reseller = Reseller.query.filter_by(tenant_id=tenant_id, id=customer.reseller_id).first()
+                        reseller = resellers.get(customer.reseller_id)
                         if reseller:
                             reseller.balance += amount_due
                             reseller_payment = ResellerPayment(
@@ -5157,6 +5173,7 @@ def generate_missing_payments(tenant_id):
                             pre_payment=False
                         )
                         db.session.add(new_payment)
+                        bills.append(new_payment)
                         _maybe_create_customer_payment_link(new_payment, customer)
                         customer.balance -= amount_due
 
@@ -5166,8 +5183,16 @@ def generate_missing_payments(tenant_id):
                 elif subscription_plan.billing_cycle == 'yearly':
                     next_billing_date += relativedelta(years=1)
                 customer.subscription_expiry_date = next_billing_date
+                # The next pending check (or _open_bills) used to autoflush.
+                # Keep one BalanceLog per cycle and refresh incremented balances.
+                db.session.flush()
 
-            apply_customer_balance_to_unpaid_payments(customer)
+            # Legacy NULL pre_payment rows are open bills but not anchors,
+            # so a newly generated bill can precede an existing one.
+            if existing_count and len(bills) > existing_count:
+                bills.sort(key=lambda bill: (bill.date, bill.id))
+            apply_customer_balance_to_unpaid_payments(customer, bills=bills)
+            db.session.flush()  # formerly the next plan lookup, including any split
 
         # Commit all changes to the database
         db.session.commit()
