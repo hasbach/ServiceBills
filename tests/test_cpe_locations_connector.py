@@ -159,3 +159,57 @@ def test_walk_fdb_ports_parses_the_real_devices_length_prefixed_index(monkeypatc
     }
     # The malformed rows must be skipped, not raise and not appear.
     assert len(result) == 4
+
+
+def test_direct_reuses_only_fresh_inventory(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    import app as appmod
+
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(vsol_olt, "monotonic", clock)
+    table = AsyncMock(return_value={
+        ("2", "0"): "1", ("3", "0"): "2", ("5", "0"): "1",
+        ("6", "0"): ONUS[0]["mac_address"], ("7", "0"): "V2801D",
+        ("10", "0"): "MoussaGhadir", ("13", "0"): "531",
+    })
+    reasons = Mock(return_value={})
+    fdb = Mock(return_value=FDB)
+    names = Mock(return_value=IFNAMES)
+    monkeypatch.setattr(vsol_olt, "_walk_onu_table", table)
+    monkeypatch.setattr(vsol_olt, "_walk_dereg_reasons", reasons)
+    monkeypatch.setattr(vsol_olt, "_walk_fdb_ports", fdb)
+    monkeypatch.setattr(vsol_olt, "_walk_if_names", names)
+
+    server = _server()
+    server.id, server.tenant_id = 2, 1
+    assert appmod._get_olt_status_core(server)[0]
+    located = appmod._get_cpe_locations_core(server)
+    assert located[0] and len(located[1]) == 2
+    assert table.await_count == reasons.call_count == 1
+    assert located == vsol_olt.get_cpe_locations(server, onus=None)
+    assert table.await_count == reasons.call_count == 2
+
+    clock.return_value += appmod._onu_inventory.TTL_SECONDS + 1
+    assert appmod._get_cpe_locations_core(server) == located
+    assert table.await_count == reasons.call_count == 3
+    assert fdb.call_count == names.call_count == 3
+
+
+def test_inventory_is_scoped_and_failed_refresh_invalidates_it(monkeypatch):
+    from unittest.mock import Mock
+
+    cache = vsol_olt.OnuInventoryCache()
+    server = _server()
+    server.id, server.tenant_id = 2, 1
+    status = Mock(return_value=(True, ONUS))
+    monkeypatch.setattr(vsol_olt, "get_olt_status", status)
+    assert cache.refresh(server)[0]
+    status.return_value = (False, "offline")
+    for tenant, device, host in [(2, 2, server.host), (1, 3, server.host),
+                                 (1, 2, "192.168.8.101")]:
+        other = _server()
+        other.tenant_id, other.id, other.host = tenant, device, host
+        assert cache.locate(other) == (False, "offline")
+    assert cache.refresh(server) == (False, "offline")
+    assert cache.locate(server) == (False, "offline")
+    assert status.call_count == 6

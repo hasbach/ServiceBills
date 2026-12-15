@@ -56,7 +56,8 @@ except ImportError as exc:
         "-- see README.md's Install section. Copying only the agent/ "
         "directory on its own is not enough.".format(exc))
 
-AGENT_VERSION = "1.3.0"
+AGENT_VERSION = "1.4.0"
+_onu_inventory = vsol_olt.OnuInventoryCache()
 
 # How many hex characters of each file's sha256 are reported. This is a
 # diagnostic, not an attestation -- see connector_fingerprint() -- so 48 bits
@@ -350,9 +351,9 @@ def execute_job(job, config):
 
     try:
         if operation == "olt_status":
-            ok, value = vsol_olt.get_olt_status(server)
+            ok, value = _onu_inventory.refresh(server)
         elif operation == "cpe_locations":
-            ok, value = vsol_olt.get_cpe_locations(server)
+            ok, value = _onu_inventory.locate(server)
         elif operation == "device_health":
             ok, value = mikrotik.get_device_health(server)
         elif operation == "test_connection":

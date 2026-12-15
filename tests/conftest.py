@@ -1,8 +1,19 @@
 import os
+import sys
 os.environ["DATABASE_PATH"] = ":memory:"
 os.environ["JWT_SECRET_KEY"] = "test-secret-not-for-prod"
 import pytest
 from app import app as flask_app, db, User, Tenant
+import vsol_olt
+
+
+@pytest.fixture(autouse=True)
+def _reset_onu_inventory(monkeypatch):
+    """Recreated databases can reuse the same tenant and OLT IDs across tests."""
+    monkeypatch.setattr("app._onu_inventory", vsol_olt.OnuInventoryCache())
+    agent = sys.modules.get("servicebills_agent")
+    if agent is not None:
+        monkeypatch.setattr(agent, "_onu_inventory", vsol_olt.OnuInventoryCache())
 
 
 @pytest.fixture

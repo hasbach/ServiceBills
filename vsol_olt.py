@@ -37,6 +37,7 @@ import asyncio
 import logging
 import re
 from datetime import datetime
+from time import monotonic
 
 from pysnmp.hlapi.v3arch.asyncio import (
     CommunityData,
@@ -440,7 +441,39 @@ def get_olt_status(server):
     return True, onus
 
 
-def get_cpe_locations(server):
+class OnuInventoryCache:
+    """Process-local inventory for serialized OLT jobs (one agent or worker)."""
+
+    TTL_SECONDS = 90
+
+    def __init__(self):
+        self._entries = {}
+
+    @staticmethod
+    def _key(server):
+        # The standalone agent serves one tenant and has no tenant_id.
+        return (getattr(server, "tenant_id", None), server.id, server.host,
+                server.api_port or DEFAULT_SNMP_PORT)
+
+    def refresh(self, server):
+        key = self._key(server)
+        self._entries.pop(key, None)
+        ok, value = get_olt_status(server)
+        now = monotonic()
+        self._entries = {k: entry for k, entry in self._entries.items()
+                         if entry[0] > now}
+        if ok and value:
+            self._entries[key] = (now + self.TTL_SECONDS, value)
+        return ok, value
+
+    def locate(self, server):
+        entry = self._entries.get(self._key(server))
+        if entry and entry[0] > monotonic():
+            return get_cpe_locations(server, onus=entry[1])
+        return get_cpe_locations(server)
+
+
+def get_cpe_locations(server, onus=None):
     """Where the OLT last saw each customer device.
 
     Returns (True, {cpe_mac: {"pon_port", "onu_id", "onu_mac"}}) or
@@ -451,9 +484,14 @@ def get_cpe_locations(server):
     GE0/10, the uplink, and attributing those to customers would place a
     majority of them on hardware they are not behind.
     """
-    ok, onus = get_olt_status(server)
-    if not ok:
-        return False, onus
+    if onus is None:
+        ok, onus = get_olt_status(server)
+        if not ok:
+            return False, onus
+    else:
+        # Agent jobs each build a new server. Preserve the status normally
+        # set by get_olt_status; FDB/ifName failures override it below.
+        _mark_checked(server, "online")
 
     # (pon, onu) -> the ONU's own MAC and reported id
     by_position = {}
