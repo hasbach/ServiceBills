@@ -1,6 +1,6 @@
 // src/context/AppContext.js
 import { shouldNotifyModuleDisabled } from '../utils/moduleDisabled.js';
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import axios from 'axios';
 
 // --- API Service Abstraction ---
@@ -261,6 +261,10 @@ const rawApiService = {
         const response = await api.get(`/customers`, { params: { page: page, per_page: perPage, search: searchQuery, sort_by: sort_by, reseller_id: reseller_id, status: status, sort_desc: sortDesc, expiry_day: expiryDay } });
         return response.data; // Returns the data object directly
     },
+    fetchCustomerOptions: async () => {
+        const response = await api.get('/customers/options');
+        return response.data;
+    },
     fetchCustomer: (id) => api.get(`/customers/${id}`),
     addCustomer: (customerData) => api.post(`/customers`, customerData),
     // Customer import wizard (docs/superpowers/specs/2026-09-30-customer-import-wizard-design.md).
@@ -286,7 +290,7 @@ const rawApiService = {
     updateSubscriptionPlan: (planId, planData) => api.put(`/subscription_plans/${planId}`, planData),
     deleteSubscriptionPlan: (planId) => api.delete(`/subscription_plans/${planId}`),
     fetchPaymentCollectors: () => api.get('/payments/collectors'),
-    fetchPayments: (customerId, status, startDate, endDate, searchQuery, collectedBy, collectedDate, sort_by = 'billed_date', sort_desc = 'true', paidDateStart, paidDateEnd) => api.get(`/payments`, { params: { customer_id: customerId, status: status, start_date: startDate, end_date: endDate, search_query: searchQuery, collected_by: collectedBy, collected_date: collectedDate, sort_by: sort_by, sort_desc: sort_desc, paid_date_start: paidDateStart, paid_date_end: paidDateEnd } }),
+    fetchPayments: (customerId, status, startDate, endDate, searchQuery, collectedBy, collectedDate, sort_by = 'billed_date', sort_desc = 'true', paidDateStart, paidDateEnd, totalsOnly = false) => api.get(totalsOnly ? '/payments/totals' : '/payments', { params: { customer_id: customerId, status: status, start_date: startDate, end_date: endDate, search_query: searchQuery, collected_by: collectedBy, collected_date: collectedDate, sort_by: sort_by, sort_desc: sort_desc, paid_date_start: paidDateStart, paid_date_end: paidDateEnd } }),
     deletePayment: (paymentId, reason) => api.delete(`/payments/${paymentId}`, { data: { reason } }),
     markPaymentAsPaid: (paymentId, data = {}) => api.put(`/payments/${paymentId}/mark_paid`, data),
     // One amount across a customer's bills (oldest first) -- action 'pay' or 'collect'.
@@ -448,6 +452,7 @@ export const apiService = Object.fromEntries(
 
 // --- Context for shared state ---
 export const AppContext = createContext();
+const SnackbarContext = createContext();
 
 export const AppContextProvider = ({ children }) => {
     const [token, setToken] = useState(localStorage.getItem('token'));
@@ -556,23 +561,23 @@ export const AppContextProvider = ({ children }) => {
         return () => clearInterval(id);
     }, [isOnprem, refreshSystemInfo]);
 
-    const hasModule = (key) => key === 'core' || key === 'office' || (Array.isArray(modules) && modules.includes(key));
+    const hasModule = useCallback((key) => key === 'core' || key === 'office' || (Array.isArray(modules) && modules.includes(key)), [modules]);
 
-    const login = async (credentials) => {
+    const login = useCallback(async (credentials) => {
         const response = await apiService.login(credentials);
         setToken(response.data.access_token);
         setUser(response.data.user);
         return response;
-    };
+    }, []);
 
-    const logout = () => {
+    const logout = useCallback(() => {
         setToken(null);
         setUser(null);
-    };
+    }, []);
 
-    const value = {
+    const snackbarValue = useMemo(() => ({ snackbar, setSnackbar }), [snackbar]);
+    const value = useMemo(() => ({
         apiService,
-        snackbar,
         setSnackbar,
         token,
         user,
@@ -587,11 +592,14 @@ export const AppContextProvider = ({ children }) => {
         refreshSystemInfo,
         login,
         logout
-    };
+    }), [token, user, isAuthenticated, modules, hasModule, refreshModules, systemInfo,
+        systemInfoLoaded, isOnprem, readOnly, refreshSystemInfo, login, logout]);
 
     return (
         <AppContext.Provider value={value}>
-            {children}
+            <SnackbarContext.Provider value={snackbarValue}>
+                {children}
+            </SnackbarContext.Provider>
         </AppContext.Provider>
     );
 };
@@ -600,6 +608,14 @@ export const useAppContext = () => {
     const context = useContext(AppContext);
     if (!context) {
         throw new Error('useAppContext must be used within an AppContextProvider');
+    }
+    return context;
+};
+
+export const useSnackbarContext = () => {
+    const context = useContext(SnackbarContext);
+    if (!context) {
+        throw new Error('useSnackbarContext must be used within an AppContextProvider');
     }
     return context;
 };

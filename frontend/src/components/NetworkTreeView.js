@@ -34,10 +34,13 @@ const STALE_AFTER_MS = 30 * 60 * 1000;
 // STALE_AFTER_MS above (which only governs the one-shot "catch up on mount if
 // very stale" effect). DeltaNet's own tenant runs in 'agent' mode, so this
 // does not block the shared web worker the way a 5-minute interval would in
-// 'direct' mode -- see the design doc. Bump to 15 * 60 * 1000 if on-prem-agent
-// or OLT load becomes a concern later; this is the only place the interval
-// is defined.
+// 'direct' mode -- see the design doc. Agent mode uses 15 minutes to match
+// the scheduler and avoid extra full walks from open tabs.
 const AUTO_REFRESH_PERIOD_MS = 5 * 60 * 1000;
+// Results are stamped at completion. Allow for the previous tick's walk and timer jitter.
+const AUTO_REFRESH_GRACE_MS = 90 * 1000;
+export const autoRefreshPeriod = (accessMode) => accessMode === 'agent'
+    ? 15 * 60 * 1000 : AUTO_REFRESH_PERIOD_MS;
 
 /** '2026-09-05 12:00:00' (UTC, as the API emits it) -> "4 min ago". */
 export function describeAge(stamp, now = Date.now()) {
@@ -71,11 +74,15 @@ export function isStale(stamp, now = Date.now()) {
  * already uses. Pure and exported so it is unit-tested without mounting the
  * component or touching real hardware.
  */
-export function collectAutoRefreshOltDevices(tree, refreshingIds) {
+export function collectAutoRefreshOltDevices(tree, refreshingIds, period = AUTO_REFRESH_PERIOD_MS, now = Date.now()) {
     const result = [];
     (tree || []).forEach((root) => {
         const walk = (device) => {
-            if (device.device_type === 'vsol_olt' && !(refreshingIds || {})[device.id]) {
+            const fresh = [device.last_result_at, device.lastLocateAt].some((stamp) => {
+                const then = stamp ? parseUtc(stamp) : NaN;
+                return !Number.isNaN(then) && now - then < period - AUTO_REFRESH_GRACE_MS;
+            });
+            if (device.device_type === 'vsol_olt' && !(refreshingIds || {})[device.id] && !fresh) {
                 result.push(device);
             }
             (device.children || []).forEach(walk);
@@ -584,12 +591,13 @@ const NetworkTreeView = () => {
     // background timer.
     useEffect(() => {
         if (accessMode === 'agent' && !agentOnline) return;
+        const period = autoRefreshPeriod(accessMode);
         const interval = setInterval(() => {
             if (tickRunningRef.current) return;
             tickRunningRef.current = true;
             const { tree: currentTree, refreshingIds: currentRefreshingIds, canEditLinks: currentCanEditLinks } =
                 latestAutoRefreshRef.current;
-            const devices = collectAutoRefreshOltDevices(currentTree, currentRefreshingIds);
+            const devices = collectAutoRefreshOltDevices(currentTree, currentRefreshingIds, period);
             (async () => {
                 try {
                     for (const device of devices) {
@@ -616,7 +624,7 @@ const NetworkTreeView = () => {
                     tickRunningRef.current = false;
                 }
             })();
-        }, AUTO_REFRESH_PERIOD_MS);
+        }, period);
         return () => clearInterval(interval);
         // refreshOlt/locateCustomers are stable for a given device set, same
         // as the one-shot stale-refresh effect above; latestAutoRefreshRef

@@ -33,11 +33,10 @@ import {
     SmartToy as SmartToyIcon,
 } from '@mui/icons-material';
 import { filterNavItems } from './utils/navFilter.js';
-import { AppContextProvider, useAppContext, apiService } from './context/AppContext.js';
+import { AppContextProvider, useAppContext, useSnackbarContext, apiService } from './context/AppContext.js';
 import DashboardView from './components/DashboardView.js';
 import SubscriptionsView from './components/SubscriptionsView.js';
 import PaymentsView from './components/PaymentsView.js';
-import SettingsView from './components/SettingsView.js';
 import SubscriptionPlansView from './components/SubscriptionPlansView.js';
 import ReceiptsView from './components/ReceiptsView.js';
 import LoginView from './components/LoginView.js';
@@ -50,22 +49,25 @@ import PublicPaymentView from './components/PublicPaymentView.js';
 import PublicTenantPayView from './components/PublicTenantPayView.js';
 import ResetPasswordView from './components/ResetPasswordView.js';
 import BillingView from './components/BillingView.js';
-import SuperAdminView from './components/SuperAdminView.js';
 import LandingView from './components/LandingView.js';
 import TermsView from './components/TermsView.js';
 import ServiceManagementView from './components/ServiceManagementView.js';
-import FinanceView from './components/FinanceView.js';
-import MessagingView from './components/MessagingView.js';
 import UpstreamProviderManagementView from './components/UpstreamProviderManagementView.js';
 import NetworkDeviceManagementView from './components/NetworkDeviceManagementView.js';
-import NetworkTreeView from './components/NetworkTreeView.js';
 import OAuthConsentView from './components/OAuthConsentView.js';
-import CSAgentVoiceTest from './components/CSAgentVoiceTest.js';
 import ErrorBoundary from './components/ErrorBoundary.js';
 
+// CRA's homepage "./" resolves chunks relative to the URL. Keep SPA paths
+// at the root or a single segment without a trailing slash.
 const ReportsView = lazy(() => import('./components/ReportsView.js'));
 const EnhancedReportsView = lazy(() => import('./components/EnhancedReportsView.js'));
 const NetworkMapPage = lazy(() => import('./components/NetworkMapPage.js'));
+const NetworkTreeView = lazy(() => import('./components/NetworkTreeView.js'));
+const FinanceView = lazy(() => import('./components/FinanceView.js'));
+const MessagingView = lazy(() => import('./components/MessagingView.js'));
+const SettingsView = lazy(() => import('./components/SettingsView.js'));
+const CSAgentVoiceTest = lazy(() => import('./components/CSAgentVoiceTest.js'));
+const SuperAdminView = lazy(() => import('./components/SuperAdminView.js'));
 
 // ── Navigation config ────────────────────────────────────────────────────────
 const NAV_ITEMS = [
@@ -127,7 +129,7 @@ const DRAWER_WIDTH = 280;
 
 // ── MainApp ──────────────────────────────────────────────────────────────────
 const MainApp = ({
-    customers, pagination, subscriptionPlans, businessSettings,
+    customers, setCustomers, pagination, subscriptionPlans, businessSettings,
     refetchCustomers, refetchSubscriptionPlans, setSnackbar, setBusinessSettings,
     currentPage, setCurrentPage, itemsPerPage, setItemsPerPage,
     searchQuery, setSearchQuery, customerSortBy, setCustomerSortBy,
@@ -180,12 +182,19 @@ const MainApp = ({
     useEffect(() => {
         if (!hasRole('admin') || !hasModule('whatsapp')) return undefined;
         let cancelled = false;
-        const poll = () => apiService.fetchInboxSummary()
-            .then(r => { if (!cancelled) setInboxAttention(r.data.needs_attention || 0); })
-            .catch(() => {});
+        const poll = () => {
+            if (document.hidden) return;
+            return apiService.fetchInboxSummary()
+                .then(r => { if (!cancelled) setInboxAttention(r.data.needs_attention || 0); })
+                .catch(() => {});
+        };
         poll();
         const i = setInterval(poll, 20000);
-        return () => { cancelled = true; clearInterval(i); };
+        document.addEventListener('visibilitychange', poll);
+        return () => {
+            cancelled = true; clearInterval(i);
+            document.removeEventListener('visibilitychange', poll);
+        };
     }, [modules]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const restoreRoute = useCallback((location) => {
@@ -282,7 +291,7 @@ const MainApp = ({
             case 'network-devices': return <NetworkDeviceManagementView />;
             case 'network-tree': return <NetworkTreeView />;
             case 'network-map': return <NetworkMapPage />;
-            case 'subscriptions': return <SubscriptionsView customers={customers} pagination={pagination} subscriptionPlans={subscriptionPlans} businessSettings={businessSettings} refetchCustomers={refetchCustomers} setSnackbar={setSnackbar} currentPage={currentPage} setCurrentPage={setCurrentPage} itemsPerPage={itemsPerPage} setItemsPerPage={setItemsPerPage} searchQuery={searchQuery} setSearchQuery={setSearchQuery} customerSortBy={customerSortBy} setCustomerSortBy={setCustomerSortBy} customerResellerId={customerResellerId} setCustomerResellerId={setCustomerResellerId} customerStatus={customerStatus} setCustomerStatus={setCustomerStatus} customerExpiryDay={customerExpiryDay} setCustomerExpiryDay={setCustomerExpiryDay} />;
+            case 'subscriptions': return <SubscriptionsView customers={customers} setCustomers={setCustomers} pagination={pagination} subscriptionPlans={subscriptionPlans} businessSettings={businessSettings} refetchCustomers={refetchCustomers} setSnackbar={setSnackbar} currentPage={currentPage} setCurrentPage={setCurrentPage} itemsPerPage={itemsPerPage} setItemsPerPage={setItemsPerPage} searchQuery={searchQuery} setSearchQuery={setSearchQuery} customerSortBy={customerSortBy} setCustomerSortBy={setCustomerSortBy} customerResellerId={customerResellerId} setCustomerResellerId={setCustomerResellerId} customerStatus={customerStatus} setCustomerStatus={setCustomerStatus} customerExpiryDay={customerExpiryDay} setCustomerExpiryDay={setCustomerExpiryDay} />;
             case 'payments': return <PaymentsView />;
             case 'receipts': return <ReceiptsView />;
             case 'reports': return <ReportsView />;
@@ -295,7 +304,7 @@ const MainApp = ({
             case 'billing': return hasRole('admin') ? <BillingView /> : <Typography>Access Denied</Typography>;
             default:
                 if (hasRole('employee') || hasRole('technician')) return <ServiceManagementView />;
-                return <SubscriptionsView customers={customers} pagination={pagination} subscriptionPlans={subscriptionPlans} businessSettings={businessSettings} refetchCustomers={refetchCustomers} setSnackbar={setSnackbar} currentPage={currentPage} setCurrentPage={setCurrentPage} itemsPerPage={itemsPerPage} setItemsPerPage={setItemsPerPage} searchQuery={searchQuery} setSearchQuery={setSearchQuery} customerSortBy={customerSortBy} setCustomerSortBy={setCustomerSortBy} customerResellerId={customerResellerId} setCustomerResellerId={setCustomerResellerId} customerStatus={customerStatus} setCustomerStatus={setCustomerStatus} customerExpiryDay={customerExpiryDay} setCustomerExpiryDay={setCustomerExpiryDay} />;
+                return <SubscriptionsView customers={customers} setCustomers={setCustomers} pagination={pagination} subscriptionPlans={subscriptionPlans} businessSettings={businessSettings} refetchCustomers={refetchCustomers} setSnackbar={setSnackbar} currentPage={currentPage} setCurrentPage={setCurrentPage} itemsPerPage={itemsPerPage} setItemsPerPage={setItemsPerPage} searchQuery={searchQuery} setSearchQuery={setSearchQuery} customerSortBy={customerSortBy} setCustomerSortBy={setCustomerSortBy} customerResellerId={customerResellerId} setCustomerResellerId={setCustomerResellerId} customerStatus={customerStatus} setCustomerStatus={setCustomerStatus} customerExpiryDay={customerExpiryDay} setCustomerExpiryDay={setCustomerExpiryDay} />;
         }
     };
 
@@ -358,7 +367,7 @@ const MainApp = ({
 
 
 // This component now decides whether to show the Login/Register screens or the MainApp
-const AppContent = () => {
+export const AppContent = () => {
     const { isAuthenticated, setSnackbar, user, systemInfo, systemInfoLoaded } = useAppContext();
     const location = useLocation();
     const isSuperadmin = (user?.role || '') === 'superadmin';
@@ -447,18 +456,9 @@ const AppContent = () => {
         }
     }, [setSnackbar]);
 
-    // Debounced search query
-    const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
-
-    useEffect(() => {
-        const timerId = setTimeout(() => {
-            setDebouncedSearchQuery(searchQuery);
-        }, 500);
-        return () => clearTimeout(timerId);
-    }, [searchQuery]);
-
+    // The search input already debounces changes by 500 ms.
     customerQueryRef.current = {
-        page: currentPage, perPage: itemsPerPage, search: debouncedSearchQuery,
+        page: currentPage, perPage: itemsPerPage, search: searchQuery,
         sortBy: customerSortBy, resellerId: customerResellerId, status: customerStatus,
         expiryDay: customerExpiryDay,
     };
@@ -470,7 +470,7 @@ const AppContent = () => {
         if (isAuthenticated && !isSuperadmin) {
             refetchCustomers();
         }
-    }, [currentPage, itemsPerPage, debouncedSearchQuery, customerSortBy, customerResellerId, customerStatus, customerExpiryDay, isAuthenticated, isSuperadmin, refetchCustomers]);
+    }, [currentPage, itemsPerPage, searchQuery, customerSortBy, customerResellerId, customerStatus, customerExpiryDay, isAuthenticated, isSuperadmin, refetchCustomers]);
 
     useEffect(() => {
         if (isAuthenticated && !isSuperadmin) {
@@ -537,7 +537,11 @@ const AppContent = () => {
 
     // Platform operators get the cross-tenant admin console, not the tenant app.
     if (isSuperadmin) {
-        return <SuperAdminView />;
+        return (
+            <Suspense fallback={<CircularProgress aria-label="Loading page" />}>
+                <SuperAdminView />
+            </Suspense>
+        );
     }
 
     // --- FIX: Show loader while loading is true, even after authentication ---
@@ -552,6 +556,7 @@ const AppContent = () => {
 
     return <MainApp
         customers={customers}
+        setCustomers={setCustomers}
         pagination={pagination}
         subscriptionPlans={subscriptionPlans}
         businessSettings={businessSettings}
@@ -591,7 +596,7 @@ function ThemedApp() {
             <ErrorBoundary>
                 <BrowserRouter>
                     <AppContextProvider>
-                        <AppContentWrapper />
+                        <AppContentWrapper><AppContent /></AppContentWrapper>
                     </AppContextProvider>
                 </BrowserRouter>
             </ErrorBoundary>
@@ -600,8 +605,8 @@ function ThemedApp() {
 }
 
 // A new wrapper component to handle the snackbar logic
-const AppContentWrapper = () => {
-    const { snackbar, setSnackbar } = useAppContext();
+export const AppContentWrapper = ({ children }) => {
+    const { snackbar, setSnackbar } = useSnackbarContext();
 
     const handleCloseSnackbar = (event, reason) => {
         if (reason === 'clickaway') {
@@ -612,7 +617,7 @@ const AppContentWrapper = () => {
 
     return (
         <>
-            <AppContent />
+            {children}
             <Snackbar open={snackbar.open} autoHideDuration={6000} onClose={handleCloseSnackbar}>
                 <Alert onClose={handleCloseSnackbar} severity={snackbar.severity} sx={{ width: '100%' }}>
                     {snackbar.message}

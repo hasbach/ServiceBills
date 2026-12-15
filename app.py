@@ -776,6 +776,9 @@ class NetworkAgentJob(db.Model):
     written (see _expire_job_if_stale's docstring); a real Cron Job could
     replace this now, but nothing has needed it enough to be worth the
     change."""
+    __table_args__ = (
+        db.Index('ix_network_agent_job_device_op', 'device_id', 'operation', 'status', 'created_at'),
+    )
     id = db.Column(db.Integer, primary_key=True)
     tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
     device_id = db.Column(db.Integer, db.ForeignKey('network_device.id'), nullable=False)
@@ -959,6 +962,7 @@ class Customer(db.Model):
     __table_args__ = (
         db.UniqueConstraint('tenant_id', 'cpe_mac_address',
                             name='uq_customer_tenant_cpe_mac'),
+        db.Index('ix_customer_reseller_id', 'reseller_id'),
     )
     # In the Customer model, add a property:
     @property
@@ -1603,11 +1607,19 @@ class Payment(db.Model):
     reverted_by = db.relationship('User', foreign_keys=[reverted_by_id])
     refunded_by = db.relationship('User', foreign_keys=[refunded_by_id])
 
+    __table_args__ = (
+        db.Index('ix_payment_tenant_date', tenant_id, date),
+        db.Index('ix_payment_tenant_paid_or_billed', tenant_id, func.coalesce(paid_at, date)),
+        db.Index('ix_payment_tenant_received', tenant_id, func.coalesce(collected_at, paid_at)),
+    )
+
 
 def _signed_payment_amount():
     """SQL: a payment's amount as revenue -- negative for a refund row, which
     gives money back in the month it was paid out (the original payment keeps
     its own month, so a closed month is never rewritten)."""
+    # Keep payment-window COALESCE arguments in index order: (paid_at, date)
+    # for revenue and (collected_at, paid_at) for receipts.
     return db.case((Payment.is_refund.is_(True), -Payment.amount), else_=Payment.amount)
 
 
@@ -2090,6 +2102,7 @@ class SupportTicket(db.Model):
     logs = db.relationship('TicketLog', backref='ticket', lazy=True, cascade="all, delete-orphan")
 
 class TicketLog(db.Model):
+    __table_args__ = (db.Index('ix_ticket_log_ticket_id', 'ticket_id'),)
     id = db.Column(db.Integer, primary_key=True)
     tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
     ticket_id = db.Column(db.Integer, db.ForeignKey('support_ticket.id'), nullable=False)
@@ -4111,7 +4124,7 @@ def _split_bill(bill, portion, customer, notify_later=None):
     return remainder
 
 
-def apply_customer_balance_to_unpaid_payments(customer, notify_later=None):
+def apply_customer_balance_to_unpaid_payments(customer, notify_later=None, *, bills=None):
     """Settle the customer's unpaid bills out of credit they already have.
 
     Customer.balance is the NET position: every path that creates an unpaid
@@ -4127,7 +4140,8 @@ def apply_customer_balance_to_unpaid_payments(customer, notify_later=None):
     only part of it, and marks them settled_from_credit. Bills a collector is
     already holding cash for (collected, unconfirmed) are left to that
     collection. The balance itself never changes here. Caller commits."""
-    bills = _open_bills(customer)
+    if bills is None:
+        bills = _open_bills(customer)
     if not bills:
         return
     credit = float(customer.balance or 0) + sum(float(b.amount) for b in bills)
@@ -5063,6 +5077,31 @@ def generate_missing_payments(tenant_id):
         # Get all active customers
         customers = Customer.query.filter_by(tenant_id=tenant_id, is_subscription_active=True).all()
 
+        plans = {p.id: p for p in SubscriptionPlan.query.filter_by(tenant_id=tenant_id)}
+        resellers = {r.id: r for r in Reseller.query.filter_by(tenant_id=tenant_id)}
+        # Refund dates are not billing anchors, even when pre_payment is false.
+        last_bill_dates = dict(db.session.query(Payment.customer_id, func.max(Payment.date))
+                               .filter_by(tenant_id=tenant_id, pre_payment=False)
+                               .filter(Payment.is_refund.isnot(True))
+                               .group_by(Payment.customer_id).all())
+
+        # Every unpaid row blocks a duplicate date, but only actual bills
+        # participate in credit settlement (same rules as _open_bills).
+        pending_dates = set()
+        open_bills = {}
+        unpaid = (Payment.query.filter_by(tenant_id=tenant_id, paid=False)
+                  .join(Customer, Customer.id == Payment.customer_id)
+                  .filter(Customer.tenant_id == tenant_id, Customer.is_subscription_active.is_(True))
+                  .order_by(Payment.customer_id, Payment.date, Payment.id))
+        for payment in unpaid:
+            pending_dates.add((payment.customer_id, payment.date))
+            if not payment.pre_payment and not payment.is_refund:
+                open_bills.setdefault(payment.customer_id, []).append(payment)
+
+        reseller_dates = set(db.session.query(ResellerPayment.customer_id, ResellerPayment.date)
+                             .filter_by(tenant_id=tenant_id, type='credit_added')
+                             .filter(ResellerPayment.customer_id.isnot(None)))
+
         # Customers who were ever billed through a reseller (see the cursor
         # logic below for why this matters once they are independent again).
         once_reseller_billed = {cid for (cid,) in db.session.query(ResellerPayment.customer_id).filter(
@@ -5070,7 +5109,7 @@ def generate_missing_payments(tenant_id):
 
         for customer in customers:
             # Get the subscription plan for the customer
-            subscription_plan = SubscriptionPlan.query.filter_by(tenant_id=tenant_id, id=customer.subscription_plan_id).first()
+            subscription_plan = plans.get(customer.subscription_plan_id)
             if not subscription_plan:
                 continue  # Skip if subscription plan is missing
 
@@ -5105,17 +5144,7 @@ def generate_missing_payments(tenant_id):
                 else:
                     last_payment_date = customer.subscription_start_date
             else:
-                last_payment = Payment.query.filter_by(
-                    tenant_id=tenant_id,
-                    customer_id=customer.id,
-                    pre_payment=False
-                ).filter(
-                    # A refund row is dated the day the money went back, not a
-                    # billing date: anchoring on it moved the customer's cycle
-                    # to the refund day and skipped the bill in between.
-                    Payment.is_refund.isnot(True)
-                ).order_by(Payment.date.desc()).first()
-                last_payment_date = last_payment.date if last_payment else customer.subscription_start_date
+                last_payment_date = last_bill_dates.get(customer.id, customer.subscription_start_date)
                 # A customer who left a reseller has cycles that were billed
                 # to that reseller and so have no Payment row. Without this the
                 # cursor falls back to their last own bill (or the start date)
@@ -5140,6 +5169,9 @@ def generate_missing_payments(tenant_id):
 
 
             # Generate missing payments until the current date
+            bills = open_bills.get(customer.id, [])
+            existing_count = len(bills)
+            billed_dates = reseller_dates if customer.reseller_id else pending_dates
             while next_billing_date <= datetime.utcnow():
                 # Calculate amount considering discount
                 # Use subscription_plan.price directly as cost is removed
@@ -5147,13 +5179,10 @@ def generate_missing_payments(tenant_id):
                 if amount_due < 0:
                     amount_due = 0.0
 
-                already_billed = (
-                    has_pending_reseller_charge(customer.id, next_billing_date, tenant_id) if customer.reseller_id
-                    else has_pending_payment(customer.id, next_billing_date, tenant_id)
-                )
+                already_billed = (customer.id, next_billing_date) in billed_dates
                 if amount_due > 0 and not already_billed:
                     if customer.reseller_id:
-                        reseller = Reseller.query.filter_by(tenant_id=tenant_id, id=customer.reseller_id).first()
+                        reseller = resellers.get(customer.reseller_id)
                         if reseller:
                             reseller.balance += amount_due
                             reseller_payment = ResellerPayment(
@@ -5176,6 +5205,7 @@ def generate_missing_payments(tenant_id):
                             pre_payment=False
                         )
                         db.session.add(new_payment)
+                        bills.append(new_payment)
                         _maybe_create_customer_payment_link(new_payment, customer, notify_later=pending_notifications)
                         customer.balance -= amount_due
 
@@ -5185,8 +5215,18 @@ def generate_missing_payments(tenant_id):
                 elif subscription_plan.billing_cycle == 'yearly':
                     next_billing_date += relativedelta(years=1)
                 customer.subscription_expiry_date = next_billing_date
+                # The next pending check (or _open_bills) used to autoflush.
+                # Keep one BalanceLog per cycle and refresh incremented balances.
+                db.session.flush()
 
-            apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
+            # Legacy NULL pre_payment rows are open bills but not anchors,
+            # so a newly generated bill can precede an existing one.
+            if existing_count and len(bills) > existing_count:
+                bills.sort(key=lambda bill: (bill.date, bill.id))
+            apply_customer_balance_to_unpaid_payments(
+                customer, notify_later=pending_notifications, bills=bills
+            )
+            db.session.flush()  # formerly the next plan lookup, including any split
 
         # Commit all changes to the database
         db.session.commit()
@@ -5253,22 +5293,24 @@ def recalculate_estimated_profit(tenant_id):
     try:
         customers = Customer.query.filter_by(
             tenant_id=tenant_id, is_subscription_active=True
-        ).options(db.joinedload(Customer.subscription_plan)).all()
+        ).with_entities(
+            Customer.discount, Customer.cost_override,
+            SubscriptionPlan.price, SubscriptionPlan.cost, SubscriptionPlan.billing_cycle,
+        ).outerjoin(SubscriptionPlan, Customer.subscription_plan_id == SubscriptionPlan.id).all()
 
         estimated_income = 0.0
         estimated_cost = 0.0
 
-        for customer in customers:
-            plan = customer.subscription_plan
-            if not plan:
+        for discount, cost_override, price, cost, billing_cycle in customers:
+            if billing_cycle is None:
                 continue
 
-            effective_price = max(0.0, plan.price - (customer.discount or 0.0))
-            effective_cost = customer.cost_override if customer.cost_override is not None else plan.cost
+            effective_price = max(0.0, price - (discount or 0.0))
+            effective_cost = cost_override if cost_override is not None else cost
 
-            if plan.billing_cycle == 'monthly':
+            if billing_cycle == 'monthly':
                 factor = 1.0
-            elif plan.billing_cycle == 'yearly':
+            elif billing_cycle == 'yearly':
                 factor = 1.0 / 12
             else:
                 continue  # Unrecognized cycle: skip, matches generate_missing_payments
@@ -5353,13 +5395,9 @@ def _run_scheduled_job(job_name, fn):
     stuck behind the other side's transaction. Moving to one-shot, externally
     triggered invocations (see the HTTP route below) removes most of those
     overlap windows, but not all: a retried or manually-repeated trigger for
-    the *same* job is an independent process that can still genuinely
-    overlap a still-running previous one, so the advisory lock stays as the
-    actual correctness guarantee. It's session-scoped, so a killed/crashed
-    process (including
-    this function raising before its own cleanup runs) can never leave it
-    stuck held -- the lock is released the moment that process's DB
-    connection closes, which happens no later than process exit either way.
+    the *same* job can overlap a previous invocation. The session-level
+    advisory lock must stay on one Postgres backend until explicit unlock,
+    even as the job commits and returns ORM connections to the pool.
 
     SQLite (tests, and local dev without a Postgres DATABASE_URL) has no
     advisory locks, and a single-process SQLite setup can't have this race
@@ -5367,37 +5405,45 @@ def _run_scheduled_job(job_name, fn):
     """
     with app.app_context():
         is_postgres = db.engine.dialect.name == 'postgresql'
-        lock_key = None
-        if is_postgres:
-            import zlib
-            lock_key = zlib.crc32(job_name.encode()) & 0x7fffffff
-            got_lock = db.session.execute(
-                db.text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}
-            ).scalar()
-            if not got_lock:
-                logging.info(f"Scheduled job '{job_name}' is already running in another "
-                             f"process; skipping this fire.")
-                return
-
-        try:
-            run = ScheduledJobRun(job_name=job_name, status='running', started_at=datetime.utcnow())
-            db.session.add(run)
-            db.session.commit()
-            try:
-                fn()
-                run.status = 'success'
-            except Exception as e:
-                db.session.rollback()
-                run = db.session.get(ScheduledJobRun, run.id)
-                run.status = 'failed'
-                run.error = str(e)[:2000]
-                logging.error(f"Scheduled job '{job_name}' failed: {e}")
-            run.finished_at = datetime.utcnow()
-            db.session.commit()
-        finally:
+        with (db.engine.connect() if is_postgres else contextlib.nullcontext()) as lock_conn:
             if is_postgres:
-                db.session.execute(db.text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                import zlib
+                lock_key = zlib.crc32(job_name.encode()) & 0x7fffffff
+                got_lock = lock_conn.execute(
+                    db.text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}
+                ).scalar()
+                if not got_lock:
+                    logging.info(f"Scheduled job '{job_name}' is already running in another "
+                                 f"process; skipping this fire.")
+                    return
+
+            try:
+                if is_postgres:
+                    # End the transaction without releasing the session-level lock.
+                    lock_conn.commit()
+                run = ScheduledJobRun(job_name=job_name, status='running', started_at=datetime.utcnow())
+                db.session.add(run)
                 db.session.commit()
+                try:
+                    fn()
+                    run.status = 'success'
+                except Exception as e:
+                    db.session.rollback()
+                    run = db.session.get(ScheduledJobRun, run.id)
+                    run.status = 'failed'
+                    run.error = str(e)[:2000]
+                    logging.error(f"Scheduled job '{job_name}' failed: {e}")
+                run.finished_at = datetime.utcnow()
+                db.session.commit()
+            finally:
+                if is_postgres:
+                    try:
+                        lock_conn.execute(db.text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                        lock_conn.commit()
+                    except Exception:
+                        # Pool rollback alone cannot release a session-level lock.
+                        lock_conn.invalidate()
+                        raise
         _prune_scheduled_job_runs()
 
 
@@ -5494,7 +5540,7 @@ def send_daily_whatsapp_keepalive_with_context():
 # Never clicks anything on the portal. Two callers as of Phase 3: the
 # staff-triggered manual route (sync_customer_upstream_status below), and the
 # opt-in scheduled automation job (auto_sync_upstream_status_for_tenant) --
-# both route through _sync_customer_upstream_status_core so the concurrency
+# both use the shared semaphore so the concurrency
 # limit applies no matter which one is calling.
 #
 # Phase 3: caps concurrent Playwright/Chromium sessions -- previously
@@ -5530,6 +5576,7 @@ _UPSTREAM_SYNC_ACQUIRE_TIMEOUT_SECONDS = 30
 _OLT_CHECK_CONCURRENCY_LIMIT = 1
 _olt_check_semaphore = threading.Semaphore(_OLT_CHECK_CONCURRENCY_LIMIT)
 _OLT_CHECK_ACQUIRE_TIMEOUT_SECONDS = 30
+_onu_inventory = vsol_olt.OnuInventoryCache()
 
 
 def _get_olt_status_core(device, block=True, timeout=None):
@@ -5539,23 +5586,18 @@ def _get_olt_status_core(device, block=True, timeout=None):
     if not acquired:
         return False, 'Too many OLT checks already in progress -- try again shortly.'
     try:
-        return vsol_olt.get_olt_status(device)
+        return _onu_inventory.refresh(device)
     finally:
         _olt_check_semaphore.release()
 
 
 def _get_cpe_locations_core(device, block=True, timeout=None):
-    """The CPE-location walk, gated by the same semaphore as
-    _get_olt_status_core -- vsol_olt.get_cpe_locations performs its own
-    get_olt_status walk plus two more SNMP walks against the same OLT, so it
-    must be serialized against the plain status walk too, not just against
-    itself. Returns (ok, result) in the same shape as
-    vsol_olt.get_cpe_locations."""
+    """Serialize FDB and ifName walks with status checks even on a cache hit."""
     acquired = _olt_check_semaphore.acquire(blocking=block, timeout=timeout)
     if not acquired:
         return False, 'Too many OLT checks already in progress -- try again shortly.'
     try:
-        return vsol_olt.get_cpe_locations(device)
+        return _onu_inventory.locate(device)
     finally:
         _olt_check_semaphore.release()
 
@@ -5582,6 +5624,7 @@ def _sync_customer_upstream_status_core(customer, provider, block=True, timeout=
 # manual route: never suspends/unsuspends anything, only refreshes
 # upstream_last_status/upstream_actual_expiry.
 _UPSTREAM_AUTO_SYNC_MIN_INTERVAL = timedelta(hours=20)
+_UPSTREAM_AUTO_SYNC_BATCH_SIZE = 25
 
 
 def auto_sync_upstream_status_for_tenant(tenant_id):
@@ -5589,7 +5632,7 @@ def auto_sync_upstream_status_for_tenant(tenant_id):
     so a manual re-trigger landing close to this job's own daily Cron Job run
     (or, historically, the old in-process scheduler's restart-driven re-fires)
     doesn't re-sync the same customer many times in one day.
-    Routes every real portal call through _sync_customer_upstream_status_core,
+    Routes bounded provider batches through the shared semaphore,
     so the Playwright concurrency limit applies here exactly as it does for
     the manual button. Never raises -- one customer's failure (portal down,
     timeout) doesn't stop the rest of this tenant's customers, and one
@@ -5608,34 +5651,59 @@ def auto_sync_upstream_status_for_tenant(tenant_id):
     ).filter(
         db.or_(Customer.upstream_last_synced_at.is_(None), Customer.upstream_last_synced_at < cutoff)
     ).all()
+    # Snapshot plain values before rollback expires ORM objects. No lazy loads
+    # (and therefore no pooled DB connection) may occur during browser work.
+    grouped = {}
     for customer in customers:
-        try:
-            provider = UpstreamProvider.query.filter_by(
-                id=customer.upstream_provider_id, tenant_id=tenant_id).first()
-            if not provider:
-                continue
-            # block=True, timeout=None: no HTTP client is waiting on this,
-            # so just wait for the semaphore rather than failing fast.
-            ok, result = _sync_customer_upstream_status_core(customer, provider, block=True, timeout=None)
-            if not ok:
-                logging.warning(f"Auto-sync failed for customer {customer.id} (tenant {tenant_id}): {result}")
-                continue
-            customer.upstream_last_status = result['status']
-            if result['expiry'] is not None:
-                customer.upstream_actual_expiry = result['expiry']
-            customer.upstream_last_synced_at = datetime.utcnow()
-            db.session.commit()
-        except Exception as e:
-            db.session.rollback()
-            logging.error(f"Auto-sync error for customer {customer.id} (tenant {tenant_id}): {e}")
-        finally:
-            # End this customer's transaction on EVERY path. The `continue`
-            # branches above (no provider, failed portal check) used to skip
-            # the commit, so a run where many checks fail kept one transaction
-            # open for hours, holding read locks that blocked a deploy-time
-            # ALTER TABLE business_settings (2026-10-06 incident). No-op after
-            # the success-path commit.
-            db.session.rollback()
+        grouped.setdefault(customer.upstream_provider_id, []).append(
+            (customer.id, customer.upstream_username))
+    providers = {
+        provider.id: SimpleNamespace(
+            id=provider.id, product=provider.product,
+            portal_url=provider.portal_url, portal_username=provider.portal_username,
+            portal_password=provider.portal_password)
+        for provider in UpstreamProvider.query.filter(
+            UpstreamProvider.tenant_id == tenant_id,
+            UpstreamProvider.id.in_(list(grouped)),
+        ).all()
+    }
+    db.session.rollback()
+    for provider_id, linked_customers in grouped.items():
+        provider = providers.get(provider_id)
+        if provider is None:
+            continue
+        adapter = upstream_portal_krypton if provider.product == 'krypton' else upstream_portal
+        for offset in range(0, len(linked_customers), _UPSTREAM_AUTO_SYNC_BATCH_SIZE):
+            chunk = linked_customers[offset:offset + _UPSTREAM_AUTO_SYNC_BATCH_SIZE]
+            try:
+                # Same browser cap as manual sync, released between chunks.
+                _upstream_sync_semaphore.acquire()
+                try:
+                    results = adapter.get_subscriber_statuses(
+                        provider, [username for _, username in chunk])
+                finally:
+                    _upstream_sync_semaphore.release()
+                for customer_id, username in chunk:
+                    ok, result = results[username]
+                    if not ok:
+                        logging.warning(f"Auto-sync failed for customer {customer_id} (tenant {tenant_id}): {result}")
+                        continue
+                    customer = Customer.query.filter_by(id=customer_id, tenant_id=tenant_id).first()
+                    # A manual edit while scraping must not apply another link's result.
+                    if (customer is None or customer.upstream_provider_id != provider_id
+                            or customer.upstream_username != username):
+                        continue
+                    customer.upstream_last_status = result['status']
+                    if result['expiry'] is not None:
+                        customer.upstream_actual_expiry = result['expiry']
+                    customer.upstream_last_synced_at = datetime.utcnow()
+                db.session.commit()
+            except Exception as e:
+                logging.error(f"Auto-sync error for provider {provider_id} (tenant {tenant_id}): {e}")
+            finally:
+                db.session.rollback()
+            # Give waiting manual requests a chance before reacquiring the slot.
+            time.sleep(0)
 
 
 def auto_sync_upstream_status_with_context():
@@ -5766,16 +5834,9 @@ def refresh_agent_mode_network_status_for_tenant(tenant_id):
     for device in devices:
         try:
             for operation in NETWORK_FRESHNESS_BY_DEVICE_TYPE[device.device_type]:
-                outstanding = NetworkAgentJob.query.filter(
-                    NetworkAgentJob.tenant_id == tenant_id,
-                    NetworkAgentJob.device_id == device.id,
-                    NetworkAgentJob.operation == operation,
-                    NetworkAgentJob.status.in_(('pending', 'claimed')),
-                ).first()
+                outstanding = find_outstanding_job(tenant_id, device.id, operation)
                 if outstanding:
-                    _expire_job_if_stale(outstanding)
-                    if outstanding.status in ('pending', 'claimed'):
-                        continue
+                    continue
                 # Commit tenant-wide maintenance with the first job of this refresh.
                 job, error = _create_scheduled_device_job(
                     device, operation, run_tenant_maintenance=(created == 0))
@@ -5788,6 +5849,9 @@ def refresh_agent_mode_network_status_for_tenant(tenant_id):
         except Exception as e:
             db.session.rollback()
             logging.error(f"Scheduled network freshness refresh failed for device {device.id} (tenant {tenant_id}): {e}")
+    # Persist lazy expiry and release lookup locks even when every job was
+    # reused (and no job-creation commit ran).
+    db.session.commit()
     if created:
         logging.info(f"Scheduled network freshness: created {created} job(s) for tenant {tenant_id}")
 
@@ -6749,6 +6813,16 @@ def get_customers():
         return jsonify({'error': str(e)}), 400
     
 
+@app.route('/api/customers/options', methods=['GET'])
+@jwt_required()
+def get_customer_options():
+    rows = (tenant_query(Customer)
+            .with_entities(Customer.id, Customer.name, Customer.phone)
+            .order_by(Customer.name, Customer.id)
+            .all())
+    return jsonify([{'id': row.id, 'name': row.name, 'phone': row.phone} for row in rows])
+
+
 @app.route('/api/customers/<int:customer_id>', methods=['GET'])
 @jwt_required()
 def get_customer_detail(customer_id):
@@ -7024,6 +7098,8 @@ def update_customer(customer_id):
         if not customer:
             return jsonify({'message': 'Customer not found!'}), 404
 
+        estimate_fields = ('subscription_plan_id', 'discount', 'cost_override', 'is_subscription_active')
+        previous_estimate_values = tuple(getattr(customer, field) for field in estimate_fields)
         data = request.json
         if _is_cashier_only() and 'balance' in (data or {}):
             return jsonify({'error': 'Your role cannot change the account balance.'}), 403
@@ -7204,7 +7280,9 @@ def update_customer(customer_id):
             customer.notes = _clean_customer_notes(data['notes'])
         
         db.session.commit()
-        recalculate_estimated_profit(customer.tenant_id)
+        if any(getattr(customer, field) != previous
+               for field, previous in zip(estimate_fields, previous_estimate_values)):
+            recalculate_estimated_profit(customer.tenant_id)
 
         return jsonify({
             'message': 'Customer updated successfully!',
@@ -7759,6 +7837,7 @@ def get_payment_collectors():
     ])
 
 
+@app.route('/api/payments/totals', methods=['GET'])
 @app.route('/api/payments', methods=['GET'])
 @jwt_required()
 def get_payments():
@@ -7808,7 +7887,11 @@ def get_payments():
             if collector_id is not None:
                 query = query.filter(Payment.collected_by_id == collector_id)
         if collected_date:
-            query = query.filter(func.date(Payment.collected_at) == datetime.strptime(collected_date, '%Y-%m-%d').date())
+            collected_start = datetime.strptime(collected_date, '%Y-%m-%d')
+            query = query.filter(Payment.collected_at >= collected_start)
+            # The last representable day has no next midnight.
+            if collected_start.date() != datetime.max.date():
+                query = query.filter(Payment.collected_at < collected_start + timedelta(days=1))
     if search_query:
         # 🔥 Add search filter (case-insensitive)
         query = query.filter(Customer.name.ilike(f"%{search_query}%"))
@@ -7818,6 +7901,8 @@ def get_payments():
     # the reporting currency with each payment's locked rate, like the other
     # reports.
     totals = _payment_totals(query)
+    if request.path.endswith('/totals'):
+        return jsonify({'totals': totals})
 
     # Sorting payments
     sort_by = request.args.get('sort_by', 'billed_date')
@@ -7843,39 +7928,43 @@ def get_payments():
     #payments = query.all()
     pagination = query.paginate(page=page, per_page=per_page, error_out=False)
     return jsonify({
-        'payments': [{
-            'id': p.id,
-            'customer_id': p.customer_id,
-            'amount': float(p.amount),
-            'currency': p.currency,
-            'paid': p.paid,
-            'date': p.date.strftime('%Y-%m-%d'),
-            'paid_at': p.paid_at.strftime('%Y-%m-%d %H:%M:%S') if p.paid_at else None,
-            'collected': p.collected,
-            'collected_at': p.collected_at.strftime('%Y-%m-%d %H:%M:%S') if p.collected_at else None,
-            'collected_amount': float(p.collected_amount) if p.collected_amount is not None else None,
-            'collected_by': p.collected_by.username if p.collected_by else None,
-            'received_by': p.received_by.username if p.received_by else None,
-            'collected_via': p.collected_via,
-            'whish_transaction_number': p.whish_transaction_number,
-            'pre_payment': p.pre_payment,
-            'reason': p.reason,
-            'is_gratis': p.is_gratis,
-            'gratis_note': p.gratis_note,
-            'is_refund': p.is_refund,
-            'refund_reason': p.refund_reason,
-            'settled_from_credit': bool(p.settled_from_credit),
-            'reverted_at': p.reverted_at.strftime('%Y-%m-%d %H:%M:%S') if p.reverted_at else None,
-            'reverted_by': p.reverted_by.username if p.reverted_by else None,
-            'revert_reason': p.revert_reason,
-            'customer_name': p.customer.name,
-            'customer_address': p.customer.address,
-            'customer_phone': p.customer.phone
-             } for p in pagination.items],
+        'payments': [_serialize_payment(p) for p in pagination.items],
         'total': pagination.total,
         'pages': pagination.pages,
         'current_page': page,
         'totals': totals})
+
+
+def _serialize_payment(p):
+    return {
+        'id': p.id,
+        'customer_id': p.customer_id,
+        'amount': float(p.amount),
+        'currency': p.currency,
+        'paid': p.paid,
+        'date': p.date.strftime('%Y-%m-%d'),
+        'paid_at': p.paid_at.strftime('%Y-%m-%d %H:%M:%S') if p.paid_at else None,
+        'collected': p.collected,
+        'collected_at': p.collected_at.strftime('%Y-%m-%d %H:%M:%S') if p.collected_at else None,
+        'collected_amount': float(p.collected_amount) if p.collected_amount is not None else None,
+        'collected_by': p.collected_by.username if p.collected_by else None,
+        'received_by': p.received_by.username if p.received_by else None,
+        'collected_via': p.collected_via,
+        'whish_transaction_number': p.whish_transaction_number,
+        'pre_payment': p.pre_payment,
+        'reason': p.reason,
+        'is_gratis': p.is_gratis,
+        'gratis_note': p.gratis_note,
+        'is_refund': p.is_refund,
+        'refund_reason': p.refund_reason,
+        'settled_from_credit': bool(p.settled_from_credit),
+        'reverted_at': p.reverted_at.strftime('%Y-%m-%d %H:%M:%S') if p.reverted_at else None,
+        'reverted_by': p.reverted_by.username if p.reverted_by else None,
+        'revert_reason': p.revert_reason,
+        'customer_name': p.customer.name,
+        'customer_address': p.customer.address,
+        'customer_phone': p.customer.phone
+    }
 
 
 def _payment_totals(filtered_query):
@@ -8099,7 +8188,9 @@ def get_unpaid_payments():
 @admin_or_finance_required()
 def customer_whish_payments_report():
     has_links = modules.is_enabled(db.session.get(Tenant, current_tenant_id()), 'whish_payments')
-    query = tenant_query(CustomerPaymentLink).join(Customer)
+    query = tenant_query(CustomerPaymentLink).join(Customer).options(
+        db.contains_eager(CustomerPaymentLink.customer)
+    )
     status = request.args.get('status')
     start_date_str = request.args.get('start_date')
     end_date_str = request.args.get('end_date')
@@ -8357,7 +8448,8 @@ def mark_payment_as_paid(payment_id):
             return jsonify({
                 'message': 'Payment marked as collected!',
                 'paid': payment.paid,
-                'collected': payment.collected
+                'collected': payment.collected,
+                'payment': _serialize_payment(payment)
             })
             
         # Otherwise, action is 'pay' (confirm receipt / fully paid)
@@ -8448,6 +8540,7 @@ def mark_payment_as_paid(payment_id):
 
         return jsonify({
             'message': 'Payment updated successfully!',
+            'payment': _serialize_payment(payment),
             'remaining_amount': 0.0 if payment.paid else float(payment.amount),
             'paid': payment.paid,
             'customer_new_balance': float(customer.balance),
@@ -8827,6 +8920,7 @@ def set_payment_method(payment_id):
         payment.whish_transaction_number = None
     db.session.commit()
     return jsonify({'message': 'Payment method updated.', 'payment_id': payment.id,
+                    'payment': _serialize_payment(payment),
                     'collected_via': payment.collected_via,
                     'whish_transaction_number': payment.whish_transaction_number}), 200
 
@@ -8872,6 +8966,7 @@ def mark_payment_gratis(payment_id):
 
     return jsonify({
         'message': 'Payment marked gratis — no charge recorded.',
+        'payment': _serialize_payment(payment),
         'paid': payment.paid,
         'is_gratis': payment.is_gratis,
         'customer_new_balance': float(customer.balance),
@@ -11632,7 +11727,12 @@ def get_support_tickets():
     status = request.args.get('status')
     priority = request.args.get('priority')
     
-    query = tenant_query(SupportTicket).join(Customer).options(db.joinedload(SupportTicket.logs).joinedload(TicketLog.user))
+    query = tenant_query(SupportTicket).join(Customer).options(
+        db.selectinload(SupportTicket.customer),
+        db.joinedload(SupportTicket.logs).joinedload(TicketLog.user),
+        db.joinedload(SupportTicket.in_progress_by),
+        db.joinedload(SupportTicket.resolved_by),
+    )
     if status:
         query = query.filter_by(status=status)
     if priority:
@@ -12434,32 +12534,6 @@ def whatsapp_webhook():
                             db.session.rollback()
                             logging.warning(f"WhatsApp inbox: could not schedule media download for {wamid}: {ex_media}")
 
-                        # If voice note or audio, transcribe with ElevenLabs STT
-                        if msg_type in ['audio', 'voice'] and media_payload and settings and settings.access_token:
-                            try:
-                                audio_id = media_payload.get('audio', {}).get('id')
-                                if audio_id:
-                                    cs_stgs = CSAgentSettings.query.filter_by(tenant_id=resolved_tenant_id).first()
-                                    tenant_el_key = cs_stgs.elevenlabs_api_key if cs_stgs else None
-                                    transcript = cs_agent_tools.handle_whatsapp_audio_transcription(
-                                        settings.access_token, audio_id, api_version=settings.api_version or 'v19.0',
-                                        api_key=tenant_el_key
-                                    )
-                                    if transcript:
-                                        msg_text = f"[رسالة صوتية]: {transcript}"
-                                        if inbox_msg is not None:
-                                            try:
-                                                inbox_msg.transcript = transcript
-                                                db.session.commit()
-                                            except Exception as ex_tx:
-                                                db.session.rollback()
-                                                logging.warning(f"WhatsApp inbox: could not save transcript for {wamid}: {ex_tx}")
-                                        logging.info(f"Transcribed WhatsApp audio for {cust_name} (+{sender_phone}): {transcript}")
-                            except Exception as ex_tr:
-                                logging.warning(f"Error transcribing WhatsApp voice note: {ex_tr}")
-
-                        logging.info(f"Incoming WhatsApp reply from {cust_name} (+{sender_phone}): {msg_text}")
-
                         # NOTE: Raw per-message forwarding to forwarding_mobile has been removed.
                         # Notifications are sent exclusively via the approved 'customer_reply_alert'
                         # WhatsApp template and only when the ElevenLabs agent calls escalate_to_human().
@@ -12502,6 +12576,43 @@ def whatsapp_webhook():
                                 db.session.rollback()
                                 logging.error(f"WhatsApp inbox: could not flag conversation for {wamid}: {ex_flag}")
 
+                        tenant_el_key = None
+                        if msg_type in ('audio', 'voice') and media_payload and settings.access_token:
+                            cs_stgs = CSAgentSettings.query.filter_by(tenant_id=resolved_tenant_id).first()
+                            tenant_el_key = cs_stgs.elevenlabs_api_key if cs_stgs else None
+
+                        # Capture primitives for transcription in the task's own session.
+                        def _transcribe_voice(
+                            text=msg_text, audio_id=(media_payload or {}).get('audio', {}).get('id'),
+                            access_token=settings.access_token, api_version=settings.api_version or 'v19.0',
+                            api_key=tenant_el_key,
+                            message_id=inbox_msg.id if inbox_msg is not None else None,
+                            is_voice=msg_type in ('audio', 'voice'), appmod=_appmod
+                        ):
+                            if not is_voice or not audio_id or not access_token:
+                                return text
+                            try:
+                                transcript = cs_agent_tools.handle_whatsapp_audio_transcription(
+                                    access_token, audio_id, api_version=api_version, api_key=api_key)
+                                if transcript:
+                                    text = f"[رسالة صوتية]: {transcript}"
+                                    if message_id is not None:
+                                        try:
+                                            message = appmod.db.session.get(appmod.WhatsAppMessage, message_id)
+                                            if message is not None:
+                                                message.transcript = transcript
+                                                appmod.db.session.commit()
+                                        except Exception:
+                                            appmod.db.session.rollback()
+                                            logging.exception("WhatsApp inbox: could not save transcript")
+                            except Exception:
+                                logging.exception("Error transcribing WhatsApp voice note")
+                            return text
+
+                        if not (ai_will_run and not is_forwarding_mobile_reply and not ai_paused):
+                            msg_text = _transcribe_voice()
+                        logging.info(f"Incoming WhatsApp reply from {cust_name} (+{sender_phone}): {msg_text}")
+
                         ticket = None
                         if ai_will_run and not is_forwarding_mobile_reply and not ai_paused:
                             # 3a. CS AI Agent handles the message autonomously.
@@ -12527,9 +12638,11 @@ def whatsapp_webhook():
                                 def _run_ai_reply(
                                     appmod=_appmod, tenant_id=_tenant_id, sender=_sender,
                                     customer_id=_customer_id, text=_text, is_voice=_is_voice,
-                                    settings_id=_settings_id, inbox_message_id=_inbox_message_id
+                                    settings_id=_settings_id, inbox_message_id=_inbox_message_id,
+                                    transcribe_voice=_transcribe_voice
                                 ):
                                     try:
+                                        text = transcribe_voice()
                                         stgs = appmod.db.session.get(appmod.WhatsAppSettings, settings_id)
                                         cust = (appmod.db.session.get(appmod.Customer, customer_id)
                                                 if customer_id is not None else None)
@@ -12584,36 +12697,52 @@ def whatsapp_webhook():
                                         "your message will be redirected to customer services team, they will respond in minutes, thank you.\n\n"
                                         "سيتم تحويل رسالتك الى قسم خدمة الزبائن, يقومون بالرد خلال دقائق, شكرا لكم"
                                     )
-                                    api_version = settings.api_version or 'v19.0'
-                                    url_reply = f'https://graph.facebook.com/{api_version}/{settings.phone_number_id}/messages'
-                                    headers_reply = {
-                                        'Authorization': f'Bearer {settings.access_token}',
-                                        'Content-Type': 'application/json',
-                                    }
-                                    payload_reply = {
-                                        'messaging_product': 'whatsapp',
-                                        'to': sender_phone,
-                                        'type': 'text',
-                                        'text': {'body': reply_text}
-                                    }
-                                    try:
-                                        res_rep = requests.post(url_reply, json=payload_reply, headers=headers_reply, timeout=10)
-                                        if res_rep.ok:
-                                            logging.info(f"Sent fallback canned reply to +{sender_phone}.")
-                                            if inbox_conv is not None:
-                                                try:
-                                                    _w = ((res_rep.json() or {}).get('messages') or [{}])[0].get('id')
-                                                    whatsapp_inbox.record_outbound(
-                                                        _appmod, inbox_conv, sender='system', msg_type='text',
-                                                        text=reply_text, wa_message_id=_w)
-                                                    db.session.commit()
-                                                except Exception as ex_rec:
-                                                    db.session.rollback()
-                                                    logging.warning(f"WhatsApp inbox: could not record canned reply: {ex_rec}")
-                                        else:
-                                            logging.warning(f"Could not send fallback canned reply to +{sender_phone}: {res_rep.text}")
-                                    except Exception as ex_rep:
-                                        logging.error(f"Error sending fallback canned reply: {ex_rep}")
+                                    def _send_canned_reply(
+                                        settings_id=settings.id, tenant_id=resolved_tenant_id,
+                                        conv_id=inbox_conv.id if inbox_conv is not None else None,
+                                        sender=sender_phone, reply_text=reply_text, appmod=_appmod
+                                    ):
+                                        stgs = appmod.db.session.get(appmod.WhatsAppSettings, settings_id)
+                                        conv = (appmod.db.session.get(appmod.WhatsAppConversation, conv_id)
+                                                if conv_id is not None else None)
+                                        if stgs is None or stgs.tenant_id != tenant_id:
+                                            return
+                                        if conv is not None and conv.tenant_id != tenant_id:
+                                            return
+                                        api_version = stgs.api_version or 'v19.0'
+                                        url_reply = f'https://graph.facebook.com/{api_version}/{stgs.phone_number_id}/messages'
+                                        headers_reply = {
+                                            'Authorization': f'Bearer {stgs.access_token}',
+                                            'Content-Type': 'application/json',
+                                        }
+                                        payload_reply = {
+                                            'messaging_product': 'whatsapp',
+                                            'to': sender,
+                                            'type': 'text',
+                                            'text': {'body': reply_text}
+                                        }
+                                        try:
+                                            res_rep = requests.post(url_reply, json=payload_reply, headers=headers_reply, timeout=10)
+                                            if res_rep.ok:
+                                                logging.info(f"Sent fallback canned reply to +{sender}.")
+                                                if conv is not None:
+                                                    try:
+                                                        _w = ((res_rep.json() or {}).get('messages') or [{}])[0].get('id')
+                                                        appmod.db.session.refresh(conv)
+                                                        whatsapp_inbox.record_outbound(
+                                                            appmod, conv, sender='system', msg_type='text',
+                                                            text=reply_text, wa_message_id=_w)
+                                                        appmod.db.session.commit()
+                                                    except Exception as ex_rec:
+                                                        appmod.db.session.rollback()
+                                                        logging.warning(f"WhatsApp inbox: could not record canned reply: {ex_rec}")
+                                            else:
+                                                logging.warning(f"Could not send fallback canned reply to +{sender}: {res_rep.text}")
+                                        except Exception as ex_rep:
+                                            logging.error(f"Error sending fallback canned reply: {ex_rep}")
+
+                                    whatsapp_inbox.run_background(
+                                        app, _send_canned_reply, pool=whatsapp_inbox.media_pool())
 
         except Exception as e:
             logging.error(f"Error processing WhatsApp webhook: {e}")
@@ -13385,29 +13514,21 @@ def get_active_subscriptions_by_plan():
     Get count of active subscriptions grouped by subscription plan
     """
     try:
-        # Get all active customers and group them manually
-        active_customers = tenant_query(Customer).filter_by(is_subscription_active=True).options(
-            db.joinedload(Customer.subscription_plan)
-        ).all()
+        # Keep the order in which labels first appear in customer ID order.
+        plan_groups = (
+            tenant_query(Customer).filter_by(is_subscription_active=True)
+            .with_entities(SubscriptionPlan.name, SubscriptionPlan.price, func.count(Customer.id))
+            .outerjoin(SubscriptionPlan, Customer.subscription_plan_id == SubscriptionPlan.id)
+            .group_by(SubscriptionPlan.name, SubscriptionPlan.price)
+            .order_by(func.min(Customer.id))
+            .all()
+        )
 
-        # Dictionary to store plan counts with price info
+        # Distinct groups can still produce the same formatted label.
         plan_counts = {}
-
-        for customer in active_customers:
-            plan = customer.subscription_plan
-            if plan:
-                # Create a unique key with plan name and price
-                plan_key = f"{plan.name} - ${plan.price}"
-                if plan_key in plan_counts:
-                    plan_counts[plan_key] += 1
-                else:
-                    plan_counts[plan_key] = 1
-            else:
-                # Handle customers with no plan
-                if 'No Plan - $0' in plan_counts:
-                    plan_counts['No Plan - $0'] += 1
-                else:
-                    plan_counts['No Plan - $0'] = 1
+        for name, price, count in plan_groups:
+            plan_key = f"{name} - ${price}" if name is not None else 'No Plan - $0'
+            plan_counts[plan_key] = plan_counts.get(plan_key, 0) + count
         
         # Convert to the expected format
         result = []
@@ -13618,7 +13739,7 @@ def _locked_payment_day(payments):
     return None
 
 
-def _cash_flow_entries(win_start, win_end, settings):
+def _cash_flow_entries(win_start, win_end, settings, *, balance_only=False):
     """Every money movement whose raw timestamp falls in [win_start, win_end)
     (naive UTC, deliberately a day wider than needed on each side), as
     (channel, direction, category, local_date, amount, time_str, description,
@@ -13637,93 +13758,119 @@ def _cash_flow_entries(win_start, win_end, settings):
     they were paid from (collected_via, set by refund_payment). A bill settled from existing
     credit, gratis and reverted payments are not money moving at all.
     Everything else follows its own paid_via (NULL = cash). Each DayClose adds
-    an over/short adjustment per account on its day."""
+    an over/short adjustment per account on its day.
+
+    balance_only selects scalar columns and leaves display fields empty,
+    retaining the same movement rules for the running balance pass."""
+    # Historical balances use the same classification and date rules, but only
+    # scalar columns: no entities, relationships, descriptions or time strings.
+    def rows(model, *filters):
+        query = tenant_query(model).filter(*filters)
+        if balance_only:
+            columns = {
+                Payment: ('collected_at', 'paid_at', 'amount', 'fx_rate_to_reporting',
+                          'is_refund', 'collected_via', 'collected_by_id', 'received_by_id', 'pre_payment'),
+                ResellerPayment: ('date', 'paid_via', 'amount'),
+                Expense: ('date', 'paid_via', 'amount', 'employee_id'),
+                SupplierPayment: ('payment_date', 'paid_via', 'amount'),
+                SalaryPayment: ('payment_date', 'amount'),
+                CashEntry: ('date', 'account', 'amount', 'created_at'),
+                AccountTransfer: ('date', 'from_account', 'to_account', 'amount', 'created_at'),
+                UpstreamProviderPayment: ('date', 'paid_via', 'amount'),
+                DayClose: ('day', 'expected_cash', 'counted_cash', 'expected_whish', 'counted_whish'),
+            }[model]
+            return query.with_entities(*(getattr(model, col) for col in columns)).all()
+        if model is Payment:
+            query = query.options(db.joinedload(Payment.customer))
+        return query.all()
+
     def local_day(dt, calendar=False):
         return _local_day(settings, dt, calendar)
 
     def stamp(dt, calendar=False):
-        return _local_stamp(settings, dt, calendar)
+        return '' if balance_only else _local_stamp(settings, dt, calendar)
 
     def channel(paid_via):
         return 'whish' if paid_via == 'whish' else 'cash'
 
     out = []
     when = func.coalesce(Payment.collected_at, Payment.paid_at)
-    payments = tenant_query(Payment).filter(
+    payments = rows(Payment,
         Payment.paid == True,
         Payment.is_gratis == False,
         _payment_not_reverted(),
         Payment.settled_from_credit.isnot(True),
         when >= win_start, when < win_end,
-    ).options(db.joinedload(Payment.customer)).all()
+    )
     for p in payments:
         t = p.collected_at or p.paid_at
         amount = p.amount * float(p.fx_rate_to_reporting)
-        name = p.customer.name if p.customer else 'Unknown customer'
+        name = '' if balance_only else p.customer.name if p.customer else 'Unknown customer'
         made = p.paid_at
         if p.is_refund:
             ch = 'whish' if p.collected_via in _WHISH_VIA else 'cash'
-            out.append((ch, 'out', 'Customer refunds', local_day(t), amount, stamp(t), f"Refund to {name}", made))
+            out.append((ch, 'out', 'Customer refunds', local_day(t), amount, stamp(t), '' if balance_only else f"Refund to {name}", made))
         elif p.collected_via in _WHISH_VIA:
             how = 'payment link' if p.collected_via == 'whish' else 'transfer'
             out.append(('whish', 'in', 'Customer payments', local_day(t), amount, stamp(t),
-                        f"{name} (Whish {how})", made))
+                        '' if balance_only else f"{name} (Whish {how})", made))
         elif p.collected_via is None and (p.collected_by_id or p.received_by_id or p.pre_payment):
             out.append(('cash', 'in', 'Customer payments', local_day(t), amount, stamp(t), name, made))
 
-    for rp in tenant_query(ResellerPayment).filter(
+    for rp in rows(ResellerPayment,
             ResellerPayment.type == 'payment_received',
-            ResellerPayment.date >= win_start, ResellerPayment.date < win_end).all():
-        name = rp.reseller.name if rp.reseller else 'Unknown reseller'
+            ResellerPayment.date >= win_start, ResellerPayment.date < win_end):
+        name = '' if balance_only else rp.reseller.name if rp.reseller else 'Unknown reseller'
         out.append((channel(rp.paid_via), 'in', 'Reseller collections', local_day(rp.date), float(rp.amount),
                     stamp(rp.date), name, rp.date))
 
-    for e in tenant_query(Expense).filter(
-            Expense.is_credit == False, Expense.date >= win_start, Expense.date < win_end).all():
+    for e in rows(Expense,
+            Expense.is_credit == False, Expense.date >= win_start, Expense.date < win_end):
         cat = 'Payroll' if e.employee_id else 'Expenses'
-        label = e.category.name if e.category else 'Expense'
-        desc = f"{label}: {e.description}" if e.description else label
+        label = '' if balance_only else e.category.name if e.category else 'Expense'
+        desc = f"{label}: {e.description}" if not balance_only and e.description else label
         out.append((channel(e.paid_via), 'out', cat, local_day(e.date, True), float(e.amount),
                     stamp(e.date, True), desc, None))
 
-    for sp in tenant_query(SupplierPayment).filter(
-            SupplierPayment.payment_date >= win_start, SupplierPayment.payment_date < win_end).all():
-        name = sp.supplier.name if sp.supplier else 'Unknown supplier'
-        desc = f"{name}: {sp.reference_note}" if sp.reference_note else name
+    for sp in rows(SupplierPayment,
+            SupplierPayment.payment_date >= win_start, SupplierPayment.payment_date < win_end):
+        name = '' if balance_only else sp.supplier.name if sp.supplier else 'Unknown supplier'
+        desc = f"{name}: {sp.reference_note}" if not balance_only and sp.reference_note else name
         out.append((channel(sp.paid_via), 'out', 'Supplier payments', local_day(sp.payment_date, True),
                     float(sp.amount), stamp(sp.payment_date, True), desc, None))
 
     # Legacy payroll rows from before payroll moved onto Expense (see get_expenses).
-    for sal in tenant_query(SalaryPayment).filter(
-            SalaryPayment.payment_date >= win_start, SalaryPayment.payment_date < win_end).all():
-        name = sal.employee.name if sal.employee else 'Unknown employee'
+    for sal in rows(SalaryPayment,
+            SalaryPayment.payment_date >= win_start, SalaryPayment.payment_date < win_end):
+        name = '' if balance_only else sal.employee.name if sal.employee else 'Unknown employee'
         out.append(('cash', 'out', 'Payroll', local_day(sal.payment_date, True), float(sal.amount),
                     stamp(sal.payment_date, True), name, None))
 
-    for ce in tenant_query(CashEntry).filter(CashEntry.date >= win_start, CashEntry.date < win_end).all():
+    for ce in rows(CashEntry, CashEntry.date >= win_start, CashEntry.date < win_end):
         out.append((channel(ce.account), 'in', 'Manual cash-in', local_day(ce.date, True), float(ce.amount),
-                    stamp(ce.date, True), ce.reason, ce.created_at))
+                    stamp(ce.date, True), '' if balance_only else ce.reason, ce.created_at))
 
-    for tr in tenant_query(AccountTransfer).filter(
-            AccountTransfer.date >= win_start, AccountTransfer.date < win_end).all():
+    for tr in rows(AccountTransfer,
+            AccountTransfer.date >= win_start, AccountTransfer.date < win_end):
         src, dst = channel(tr.from_account), channel(tr.to_account)
         ld, ts, amt = local_day(tr.date, True), stamp(tr.date, True), float(tr.amount)
-        out.append((src, 'out', f"Transfer to {dst.capitalize()}", ld, amt, ts, tr.note or '', tr.created_at))
-        out.append((dst, 'in', f"Transfer from {src.capitalize()}", ld, amt, ts, tr.note or '', tr.created_at))
+        out.append((src, 'out', '' if balance_only else f"Transfer to {dst.capitalize()}", ld, amt, ts, '' if balance_only else (tr.note or ''), tr.created_at))
+        out.append((dst, 'in', '' if balance_only else f"Transfer from {src.capitalize()}", ld, amt, ts, '' if balance_only else (tr.note or ''), tr.created_at))
 
-    for up in tenant_query(UpstreamProviderPayment).filter(
+    for up in rows(UpstreamProviderPayment,
             UpstreamProviderPayment.type == 'balance_topup',
-            UpstreamProviderPayment.date >= win_start, UpstreamProviderPayment.date < win_end).all():
-        name = up.upstream_provider.name if up.upstream_provider else 'Upstream'
+            UpstreamProviderPayment.date >= win_start, UpstreamProviderPayment.date < win_end):
+        name = '' if balance_only else up.upstream_provider.name if up.upstream_provider else 'Upstream'
         out.append((channel(up.paid_via), 'out', 'Upstream top-ups', local_day(up.date), float(up.amount),
                     stamp(up.date), name, up.date))
 
     # Day-close over/short adjustments (real money, so they count in totals).
-    for dc in tenant_query(DayClose).filter(
-            DayClose.day >= win_start.date(), DayClose.day <= win_end.date()).all():
-        desc = dc.note or 'Cash count'
-        ts = stamp(dc.closed_at) if dc.closed_at else dc.day.isoformat()
-        for ch, diff in (('cash', dc.cash_diff), ('whish', dc.whish_diff)):
+    for dc in rows(DayClose,
+            DayClose.day >= win_start.date(), DayClose.day <= win_end.date()):
+        desc = '' if balance_only else (dc.note or 'Cash count')
+        ts = '' if balance_only else (stamp(dc.closed_at) if dc.closed_at else dc.day.isoformat())
+        for ch, diff in (('cash', round(float(dc.counted_cash) - float(dc.expected_cash), 4)),
+                         ('whish', round(float(dc.counted_whish) - float(dc.expected_whish), 4))):
             if abs(diff) >= 0.00005:
                 out.append((ch, 'in' if diff > 0 else 'out', _ADJUSTMENT_CATEGORY, dc.day, abs(diff), ts, desc, None))
     return out
@@ -13744,12 +13891,21 @@ def _cash_flow_for_day(day, settings):
     opening_whish = float((settings.whish_opening_amount if settings else None) or 0)
     first = min(opening_date, day) if has_opening else day
     # One day of slack on each side covers the local/UTC shift either way.
-    win_start = datetime.combine(first - timedelta(days=1), datetime.min.time())
+    win_start = datetime.combine(day - timedelta(days=1), datetime.min.time())
     win_end = datetime.combine(day + timedelta(days=2), datetime.min.time())
 
     sections = {(ch, d): {c: [] for c in (_CASH_IN_CATEGORIES if d == 'in' else _CASH_OUT_CATEGORIES)}
                 for ch in ('cash', 'whish') for d in ('in', 'out')}
     before = {'cash': 0.0, 'whish': 0.0}  # net since the opening date, up to (not including) `day`
+    if has_opening and opening_date < day:
+        history_start = datetime.combine(first - timedelta(days=1), datetime.min.time())
+        # The overlapping slack handles instants on either side of local
+        # midnight. Only this pass accumulates before, avoiding double counts.
+        history_end = datetime.combine(day + timedelta(days=1), datetime.min.time())
+        for ch, direction, _, ld, amount, _, _, _ in _cash_flow_entries(
+                history_start, history_end, settings, balance_only=True):
+            if opening_date <= ld < day:
+                before[ch] += amount if direction == 'in' else -amount
     adj_today = {'cash': 0.0, 'whish': 0.0}  # this day's own over/short adjustment, signed
     day_entries = []
     for ch, direction, cat, ld, amount, t, desc, created in _cash_flow_entries(win_start, win_end, settings):
@@ -13758,8 +13914,6 @@ def _cash_flow_for_day(day, settings):
             day_entries.append((ch, direction, amount, cat, created))
             if cat == _ADJUSTMENT_CATEGORY:
                 adj_today[ch] += amount if direction == 'in' else -amount
-        elif has_opening and opening_date <= ld < day:
-            before[ch] += amount if direction == 'in' else -amount
 
     def summarize(ch, direction):
         items = []
@@ -14710,12 +14864,27 @@ def get_customer_form_options():
 @admin_or_finance_required()
 def get_resellers():
     resellers = tenant_query(Reseller).all()
+    customers_by_reseller = _customer_ids_by_parent(Customer.reseller_id, [r.id for r in resellers])
     result = []
     for r in resellers:
         data = r.to_dict()
-        data['customers'] = [c.id for c in r.customers]
+        data['customers'] = customers_by_reseller.get(r.id, [])
         result.append(data)
     return jsonify(result), 200
+
+
+def _customer_ids_by_parent(parent_column, parent_ids):
+    customers_by_parent = {}
+    if parent_ids:
+        # Parent IDs already come from the tenant-scoped listing. Match the
+        # relationship's foreign-key lookup, including legacy assignments.
+        rows = db.session.query(parent_column, Customer.id).filter(
+            parent_column.in_(parent_ids)
+        ).order_by(Customer.id)
+        for parent_id, customer_id in rows:
+            customers_by_parent.setdefault(parent_id, []).append(customer_id)
+    return customers_by_parent
+
 
 @app.route('/api/resellers', methods=['POST'])
 @jwt_required()
@@ -14883,10 +15052,11 @@ def collect_reseller_payment(reseller_id):
 @require_module('upstream_sync')
 def get_upstream_providers():
     providers = tenant_query(UpstreamProvider).order_by(UpstreamProvider.name).all()
+    customers_by_provider = _customer_ids_by_parent(Customer.upstream_provider_id, [p.id for p in providers])
     result = []
     for p in providers:
         data = p.to_dict()
-        data['customers'] = [c.id for c in p.customers]
+        data['customers'] = customers_by_provider.get(p.id, [])
         result.append(data)
     return jsonify(result), 200
 
@@ -15472,6 +15642,7 @@ def _latest_results_by_device(devices):
     if not devices:
         return {}
     out = {}
+    onu_customers = None
     for device in devices:
         job = (tenant_query(NetworkAgentJob)
                .filter(NetworkAgentJob.device_id == device.id,
@@ -15486,7 +15657,9 @@ def _latest_results_by_device(devices):
             continue
         result = job.result
         if job.operation == 'olt_status' and result:
-            result = _resolve_onu_customers(result)
+            if isinstance(result, list) and onu_customers is None:
+                onu_customers = _onu_customer_map()
+            result = _resolve_onu_customers(result, onu_customers)
         elif job.operation == 'device_health':
             result = _with_interface_labels(job, {'result': result}).get('result')
         out[device.id] = {
@@ -15815,7 +15988,27 @@ def _normalize_mac(mac):
     return mac.strip().lower() if isinstance(mac, str) else ''
 
 
-def _resolve_onu_customers(onus):
+def _onu_customer_map():
+    """Project display fields once for all OLT results in this request."""
+    rows = (tenant_query(Customer).with_entities(
+        Customer.id, Customer.name, Customer.is_subscription_active,
+        Customer.onu_mac_address, Customer.onu_last_seen_at)
+        .filter(Customer.onu_mac_address.isnot(None)).all())
+    matches = {}
+    for customer in rows:
+        key = _normalize_mac(customer.onu_mac_address)
+        matches.setdefault(key, []).append({
+            'id': customer.id,
+            'name': customer.name,
+            'is_subscription_active': bool(customer.is_subscription_active),
+            'onu_mac_address': customer.onu_mac_address,
+            'onu_last_seen_at': customer.onu_last_seen_at.strftime('%Y-%m-%d %H:%M:%S')
+                if customer.onu_last_seen_at else None,
+        })
+    return matches
+
+
+def _resolve_onu_customers(onus, customer_map=None):
     """Attach the customers sitting behind each ONU, matched on MAC.
 
     Many customers can share one ONU (transparent bridges), so this is a
@@ -15843,32 +16036,7 @@ def _resolve_onu_customers(onus):
         return onus
 
     wanted = {_normalize_mac(onu.get('mac_address')) for onu in onus if isinstance(onu, dict)}
-    matches = {}
-    if wanted:
-        rows = tenant_query(Customer).filter(Customer.onu_mac_address.isnot(None)).all()
-        for customer in rows:
-            key = _normalize_mac(customer.onu_mac_address)
-            if key in wanted:
-                matches.setdefault(key, []).append({
-                    'id': customer.id,
-                    'name': customer.name,
-                    'is_subscription_active': bool(customer.is_subscription_active),
-                    # The MAC as STORED on the customer, not the normalized
-                    # lookup key and not the OLT's own spelling: showing the
-                    # stored value is what lets an operator spot a link made
-                    # against a badly formatted MAC, since the two only have
-                    # to agree after _normalize_mac.
-                    'onu_mac_address': customer.onu_mac_address,
-                    # When this customer's CPE was last confirmed present by a
-                    # locate run (see _apply_cpe_locations) -- the tree page
-                    # compares this against the OLT's newest 'cpe_locations'
-                    # job's finished_at (the device payload's lastLocateAt,
-                    # see _build_device_tree) to tell a customer located in
-                    # the most recent run from one merely remembered from an
-                    # older one.
-                    'onu_last_seen_at': customer.onu_last_seen_at.strftime('%Y-%m-%d %H:%M:%S')
-                        if customer.onu_last_seen_at else None,
-                })
+    matches = customer_map if customer_map is not None else (_onu_customer_map() if wanted else {})
     return [
         # Display keeps onu['mac_address'] exactly as reported; only the
         # lookup key is normalized. A non-dict entry is handed back verbatim,
@@ -16758,6 +16926,37 @@ def _prune_scheduled_agent_jobs(tenant_id):
     ).delete(synchronize_session=False)
 
 
+def find_outstanding_job(tenant_id, device_id, operation, params_match=None):
+    """Find live work without loading result payloads; params matching is portable.
+
+    Lock the device until the caller commits its reuse/insert decision on
+    PostgreSQL. SQLite needs a no-op update to acquire its writer lock
+    before the lookup, since it ignores FOR UPDATE.
+    Stale transitions are flushed with the caller's transaction.
+    """
+    from sqlalchemy.orm import defer
+
+    if db.session.get_bind().dialect.name == 'sqlite':
+        NetworkDevice.query.filter_by(tenant_id=tenant_id, id=device_id).update(
+            {NetworkDevice.id: NetworkDevice.id}, synchronize_session=False)
+    else:
+        NetworkDevice.query.filter_by(tenant_id=tenant_id, id=device_id).with_for_update().first()
+    candidates = NetworkAgentJob.query.options(defer(NetworkAgentJob.result)).filter(
+        NetworkAgentJob.tenant_id == tenant_id,
+        NetworkAgentJob.device_id == device_id,
+        NetworkAgentJob.operation == operation,
+        NetworkAgentJob.status.in_(('pending', 'claimed')),
+    ).order_by(NetworkAgentJob.id).all()
+    for job in candidates:
+        if params_match is not None and not params_match(job.params or {}):
+            continue
+        if _mark_job_if_stale(job, datetime.utcnow()):
+            db.session.flush()
+            continue
+        return job
+    return None
+
+
 def _create_device_job(device, operation, params=None, commit=True):
     """Create a job for this device operation.
 
@@ -16785,6 +16984,16 @@ def _create_device_job(device, operation, params=None, commit=True):
     if operation not in permitted:
         return None, 'A {} device cannot perform {}.'.format(
             device.device_type, operation)
+
+    if (_tenant_access_mode() == 'agent'
+            and operation in ('olt_status', 'cpe_locations', 'device_health')):
+        outstanding = find_outstanding_job(
+            device.tenant_id, device.id, operation,
+            lambda p: not p.get('_scheduled'))
+        if outstanding:
+            if commit:
+                db.session.commit()
+            return outstanding, None
 
     # No current_user_obj() helper exists in this codebase; resolve the acting
     # user the same way every other endpoint does. This field is informational
@@ -17115,23 +17324,35 @@ def _propose_label_matches(onus, customers):
     """
     onus = [o for o in onus if isinstance(o, dict) and _normalize_mac(o.get('mac_address'))]
     candidates = []
+    exact = {}
+    normalized_customers = []
+    for customer in customers:
+        key = _normalize_label(customer.name)
+        if key:
+            exact.setdefault(key, []).append(customer)
+            normalized_customers.append((customer, key))
     for onu in onus:
         onu_key = _normalize_label(onu.get('description'))
         if not onu_key:
             continue  # unlabelled ONU -- nothing to match on
-        for customer in customers:
-            customer_key = _normalize_label(customer.name)
-            if not customer_key:
+        candidates.extend((1.0, onu, customer) for customer in exact.get(onu_key, ()))
+        if len(onu_key) < _LABEL_FUZZY_MIN_LENGTH:
+            continue
+        # Keep the original a=ONU, b=customer orientation: ratio can be
+        # asymmetric, and autojunk depends on b.
+        matcher = difflib.SequenceMatcher(None, onu_key, '')
+        for customer, customer_key in normalized_customers:
+            if onu_key == customer_key or len(customer_key) < _LABEL_FUZZY_MIN_LENGTH:
                 continue
-            if onu_key == customer_key:
-                ratio = 1.0
-            else:
-                if (len(onu_key) < _LABEL_FUZZY_MIN_LENGTH
-                        or len(customer_key) < _LABEL_FUZZY_MIN_LENGTH):
-                    continue
-                ratio = difflib.SequenceMatcher(None, onu_key, customer_key).ratio()
-                if ratio < _LABEL_MATCH_THRESHOLD:
-                    continue
+            if 2 * min(len(onu_key), len(customer_key)) / (len(onu_key) + len(customer_key)) < _LABEL_MATCH_THRESHOLD:
+                continue
+            matcher.set_seq2(customer_key)
+            if (matcher.real_quick_ratio() < _LABEL_MATCH_THRESHOLD
+                    or matcher.quick_ratio() < _LABEL_MATCH_THRESHOLD):
+                continue
+            ratio = matcher.ratio()
+            if ratio < _LABEL_MATCH_THRESHOLD:
+                continue
             candidates.append((ratio, onu, customer))
 
     candidates.sort(key=lambda row: (-row[0], row[1]['mac_address'], row[2].id))
@@ -17221,7 +17442,7 @@ def get_onu_label_matches(device_id):
     # _propose_label_matches even gets a chance to skip the entry itself.
     onus = [o for o in (job.result if isinstance(job.result, list) else [])
             if isinstance(o, dict) and _normalize_mac(o.get('mac_address')) not in linked]
-    customers = tenant_query(Customer).filter(
+    customers = tenant_query(Customer).with_entities(Customer.id, Customer.name).filter(
         Customer.onu_mac_address.is_(None)).order_by(Customer.name).all()
 
     proposals, unmatched_onus, unmatched_customers = _propose_label_matches(onus, customers)
@@ -19063,6 +19284,9 @@ def serve(path):
             response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
             response.headers['Pragma'] = 'no-cache'
             response.headers['Expires'] = '0'
+        elif path.startswith('static/'):
+            # CRA puts its content-hashed build assets under static/.
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
         return response
     elif path.startswith('uploads/'):
         return send_from_directory('.', path)

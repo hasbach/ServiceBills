@@ -846,16 +846,23 @@ const PaymentsView = () => {
     // API Functions wrapped in useCallback for stability
     const fetchCustomersForDropdown = useCallback(async () => {
         try {
-            const response = await apiService.fetchCustomers();
-            setCustomers(response.customers || []);
+            const options = await apiService.fetchCustomerOptions();
+            setCustomers(options);
         } catch (error) {
             console.error("Error fetching customers for payments view:", error);
             setSnackbar({ open: true, message: 'Failed to load customers for payment entry.', severity: 'error' });
         }
     }, [apiService, setSnackbar]);
 
-    const fetchPayments = useCallback(async () => {
-        setLoading(true);
+    const paymentPageTruncated = useRef(false);
+    const paymentRequestId = useRef(0);
+    const fullFetchPending = useRef(false);
+    const fetchPayments = useCallback(async ({ background = false, totalsOnly: requestTotalsOnly = false } = {}) => {
+        // A pending list may predate the patch. Replace it with a fresh list including both changes.
+        const totalsOnly = requestTotalsOnly && !fullFetchPending.current;
+        fullFetchPending.current = !totalsOnly;
+        const requestId = ++paymentRequestId.current;
+        if (!background) setLoading(true);
         try {
             const params = { ...filters };
             if (isScopedCollector) {
@@ -880,17 +887,50 @@ const PaymentsView = () => {
                 params.sort_by,
                 params.sort_desc,
                 params.paid_date_start,
-                params.paid_date_end
+                params.paid_date_end,
+                totalsOnly
             );
-            setPayments(response.data.payments || []); // FIX: Access the 'payments' key from the response
+            if (requestId !== paymentRequestId.current) return;
+            if (!totalsOnly) {
+                const rows = response.data.payments || [];
+                paymentPageTruncated.current = response.data.total > rows.length;
+                setPayments(rows);
+            }
             setPaymentTotals(response.data.totals || null);
         } catch (error) {
             console.error("Error fetching payments:", error);
             setSnackbar({ open: true, message: 'Failed to load payments.', severity: 'error' });
         } finally {
-            setLoading(false);
+            if (requestId === paymentRequestId.current) {
+                fullFetchPending.current = false;
+                setLoading(false);
+            }
         }
     }, [filters, currentTab, apiService, setSnackbar, isScopedCollector]);
+
+    const latestFetchPayments = useRef(fetchPayments);
+    latestFetchPayments.current = fetchPayments;
+
+    // Complex filters and collection-date sorting stay server-authoritative.
+    const patchPayment = (payment) => {
+        if (latestFetchPayments.current !== fetchPayments) {
+            latestFetchPayments.current({ background: true });
+            return;
+        }
+        if (!payment || paymentPageTruncated.current || filters.collected_by || filters.collected_date ||
+            filters.paid_date_start || filters.paid_date_end || filters.sort_by === 'paid_date') {
+            fetchPayments({ background: true });
+            return;
+        }
+        const status = currentTab === 1 ? 'unpaid' : filters.status;
+        setPayments(rows => rows.flatMap(row => {
+            if (row.id !== payment.id) return [row];
+            if (((status === 'unpaid' || isScopedCollector) && payment.paid) ||
+                (status === 'paid' && !payment.paid)) return [];
+            return [payment];
+        }));
+        fetchPayments({ background: true, totalsOnly: true });
+    };
 
     const fetchCustomerBalance = useCallback(async (customerId) => {
         try {
@@ -945,7 +985,7 @@ const PaymentsView = () => {
             const response = await apiService.generateFuturePayments(payload);
             setSnackbar({ open: true, message: response.data.message, severity: 'success' });
             setShowGenerateModal(false);
-            fetchPayments(); // Refresh the list to show new payments
+            fetchPayments({ background: true }); // Refresh the list to show new payments
         } catch (error) {
             console.error("Error generating future payments:", error);
             setSnackbar({ open: true, message: 'Failed to generate future payments. ' + (error.response?.data?.error || error.message), severity: 'error' });
@@ -984,7 +1024,7 @@ const PaymentsView = () => {
                 reason: ''
             });
             setShowAddPaymentForm(false);
-            fetchPayments();
+            fetchPayments({ background: true });
             if (paymentData.customer_id) {
                 fetchCustomerBalance(paymentData.customer_id);
             }
@@ -1064,6 +1104,7 @@ const PaymentsView = () => {
 
         try {
             let response;
+            let singleRow = false;
             if (!dialog.collecting && confirmAllCollected && dialog.otherCollectedCount > 0) {
                 // Confirm every collected card of this customer in one go.
                 response = await apiService.confirmCollectedPayments(dialog.customerId);
@@ -1079,11 +1120,14 @@ const PaymentsView = () => {
                 });
             } else {
                 response = await apiService.markPaymentAsPaid(paymentId, payload);
+                // Partial receipt can create a new remaining-balance bill.
+                singleRow = action === 'collect' || !payload.partial_payment;
             }
             setSnackbar({ open: true, message: response.data.message, severity: 'success' });
             if (canReviewCredit) refreshCreditReviewCount();
 
-            fetchPayments();
+            if (singleRow) patchPayment(response.data.payment);
+            else fetchPayments({ background: true });
             if (filters.customer_id) {
                 fetchCustomerBalance(filters.customer_id);
             }
@@ -1149,7 +1193,7 @@ const PaymentsView = () => {
         try {
             const response = await apiService.markPaymentGratis(paymentId, markGratisNote);
             setSnackbar({ open: true, message: response.data.message, severity: 'success' });
-            fetchPayments();
+            patchPayment(response.data.payment);
             if (filters.customer_id) {
                 fetchCustomerBalance(filters.customer_id);
             }
@@ -1174,11 +1218,11 @@ const PaymentsView = () => {
         if (methodSubmitting || !methodDialog.payment) return;
         setMethodSubmitting(true);
         try {
-            await apiService.setPaymentMethod(methodDialog.payment.id, methodDialog.method,
+            const response = await apiService.setPaymentMethod(methodDialog.payment.id, methodDialog.method,
                 methodDialog.method === 'whish_transfer' ? methodDialog.reference : '');
             setSnackbar({ open: true, message: methodDialog.method === 'whish_transfer' ? 'Marked as Whish transfer.' : 'Marked as cash.', severity: 'success' });
             setMethodDialog({ open: false, payment: null, method: 'cash', reference: '' });
-            fetchPayments();
+            patchPayment(response.data.payment);
         } catch (error) {
             setSnackbar({ open: true, message: error.response?.data?.error || error.response?.data?.message || 'Failed to change payment method.', severity: 'error' });
         } finally {
@@ -1203,7 +1247,7 @@ const PaymentsView = () => {
             const response = await apiService.revertPayment(paymentId, revertReason.trim());
             setSnackbar({ open: true, message: response.data.message, severity: 'success' });
             setRevertDialog({ open: false, paymentId: null, outstanding: 0, customerName: '' });
-            fetchPayments();
+            fetchPayments({ background: true });
             if (filters.customer_id) {
                 fetchCustomerBalance(filters.customer_id);
             }
@@ -1222,7 +1266,7 @@ const PaymentsView = () => {
             try {
                 await apiService.deletePayment(paymentId, reason);
                 setSnackbar({ open: true, message: 'Payment deleted successfully!', severity: 'success' });
-                fetchPayments();
+                fetchPayments({ background: true });
                 if (filters.customer_id) {
                     fetchCustomerBalance(filters.customer_id);
                 }
@@ -1250,7 +1294,7 @@ const PaymentsView = () => {
                 severity: failCount ? 'warning' : 'success'
             });
             setSelected([]);
-            fetchPayments();
+            fetchPayments({ background: true });
             if (filters.customer_id) fetchCustomerBalance(filters.customer_id);
         } catch (error) {
             setSnackbar({ open: true, message: 'Bulk delete failed: ' + (error.response?.data?.error || error.response?.data?.message || error.message), severity: 'error' });
@@ -1273,7 +1317,7 @@ const PaymentsView = () => {
                 severity: failCount ? 'warning' : 'success'
             });
             setSelected([]);
-            fetchPayments();
+            fetchPayments({ background: true });
             if (filters.customer_id) fetchCustomerBalance(filters.customer_id);
         } catch (error) {
             setSnackbar({ open: true, message: 'Bulk mark paid failed: ' + (error.response?.data?.error || error.response?.data?.message || error.message), severity: 'error' });
@@ -1501,7 +1545,7 @@ const handlePrint = () => {
             });
             setSnackbar({ open: true, message: `${response.data.message} Paid out via ${refundDialog.paidVia === 'whish' ? 'Whish' : 'cash'}.`, severity: 'success' });
             closeRefundDialog();
-            fetchPayments();
+            fetchPayments({ background: true });
             if (filters.customer_id) {
                 fetchCustomerBalance(filters.customer_id);
             }
@@ -2041,7 +2085,7 @@ const handlePrint = () => {
 
             {/* Mark as Paid Dialog */}
             <CreditReviewDialog open={creditReviewOpen} onClose={() => setCreditReviewOpen(false)}
-                onChanged={() => { refreshCreditReviewCount(); fetchPayments(); }} />
+                onChanged={() => { refreshCreditReviewCount(); fetchPayments({ background: true }); }} />
 
             <Dialog open={markPaidDialog.open} onClose={() => setMarkPaidDialog({ open: false, paymentId: null, outstanding: 0, customerName: '' })} maxWidth="xs" fullWidth>
                 <DialogTitle sx={{ fontWeight: 700 }}>Update Payment Status</DialogTitle>

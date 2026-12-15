@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
     Box, Typography, Paper, Button, Grid, TextField, MenuItem,
     Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
@@ -14,15 +14,17 @@ import {
 } from '@mui/icons-material';
 import { useAppContext } from '../context/AppContext.js';
 import { escapeHtml } from '../utils/escapeHtml.js';
+import useWindowRows from './useWindowRows';
 
 const ReceiptsView = () => {
     const { apiService, setSnackbar } = useAppContext();
     const theme = useTheme();
     const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
     const [receipts, setReceipts] = useState([]);
-    const [loading, setLoading] = useState(true);
     const [searchQuery, setSearchQuery] = useState('');
-            const [selected, setSelected] = useState([]);
+    const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+    const [refreshCount, setRefreshCount] = useState(0);
+    const [selected, setSelected] = useState(() => new Set());
     const [showGenerateDialog, setShowGenerateDialog] = useState(false);
     const [generationDate, setGenerationDate] = useState({
         month: new Date().getMonth() + 1,
@@ -41,56 +43,68 @@ const ReceiptsView = () => {
     });
 
 
-    const fetchReceipts = useCallback(async () => {
-        setLoading(true);
-        try {
-            const response = await apiService.fetchReceiptLogs(searchQuery);
-            setReceipts(response.data || []);
-        } catch (error) {
-            console.error("Error fetching receipts:", error);
-            setSnackbar({ open: true, message: 'Failed to load receipts.', severity: 'error' });
-        } finally {
-            setLoading(false);
-        }
-    }, [apiService, setSnackbar, searchQuery]);
+    useEffect(() => {
+        const timer = setTimeout(() => setDebouncedSearchQuery(searchQuery), 350);
+        return () => clearTimeout(timer);
+    }, [searchQuery]);
 
     useEffect(() => {
+        // Cleanup invalidates both successes and errors from superseded requests.
+        let active = true;
+        async function fetchReceipts() {
+            try {
+                const response = await apiService.fetchReceiptLogs(debouncedSearchQuery);
+                if (active) setReceipts(response.data || []);
+            } catch (error) {
+                if (!active) return;
+                console.error("Error fetching receipts:", error);
+                setSnackbar({ open: true, message: 'Failed to load receipts.', severity: 'error' });
+            }
+        }
         fetchReceipts();
-    }, [fetchReceipts]);
+        return () => { active = false; };
+    }, [apiService, setSnackbar, debouncedSearchQuery, refreshCount]);
 
 
 
     // Filter receipts based on date and print status
-    const filteredReceipts = receipts.filter(receipt => {
-        const billingDate = new Date(receipt.billing_date);
+    const filteredReceipts = useMemo(() => {
         const startDate = dateFilters.startDate ? new Date(dateFilters.startDate) : null;
         const endDate = dateFilters.endDate ? new Date(dateFilters.endDate) : null;
 
-        // Date range filter
-        if (startDate && billingDate < startDate) return false;
-        if (endDate && billingDate > endDate) return false;
+        return receipts.filter(receipt => {
+            const billingDate = new Date(receipt.billing_date);
 
-        // Print status filter
-        const isPrinted = receipt.print_count > 0;
-        if (!dateFilters.showPrinted && isPrinted) return false;
-        if (!dateFilters.showUnprinted && !isPrinted) return false;
+            // Date range filter
+            if (startDate && billingDate < startDate) return false;
+            if (endDate && billingDate > endDate) return false;
 
-        return true;
-    }).sort((a, b) => {
-        let valA = a[dateFilters.sortBy];
-        let valB = b[dateFilters.sortBy];
-        
-        if (!valA) valA = '';
-        if (!valB) valB = '';
+            // Print status filter
+            const isPrinted = receipt.print_count > 0;
+            if (!dateFilters.showPrinted && isPrinted) return false;
+            if (!dateFilters.showUnprinted && !isPrinted) return false;
 
-        if (valA < valB) return dateFilters.sortDesc ? 1 : -1;
-        if (valA > valB) return dateFilters.sortDesc ? -1 : 1;
-        return 0;
-    });
+            return true;
+        }).sort((a, b) => {
+            let valA = a[dateFilters.sortBy];
+            let valB = b[dateFilters.sortBy];
+
+            if (!valA) valA = '';
+            if (!valB) valB = '';
+
+            if (valA < valB) return dateFilters.sortDesc ? 1 : -1;
+            if (valA > valB) return dateFilters.sortDesc ? -1 : 1;
+            return 0;
+        });
+    }, [receipts, dateFilters]);
+
+    const printedCount = useMemo(() => receipts.filter(r => r.print_count > 0).length, [receipts]);
+    const receiptRowKey = useCallback((index) => filteredReceipts[index]?.id, [filteredReceipts]);
+    const rows = useWindowRows(filteredReceipts.length, 52, receiptRowKey);
 
     const handleDateFilterChange = (field, value) => {
         setDateFilters(prev => ({ ...prev, [field]: value }));
-        setSelected([]); // Clear selection when filters change
+        setSelected(new Set()); // Clear selection when filters change
     };
 
     const clearDateFilters = () => {
@@ -100,38 +114,23 @@ const ReceiptsView = () => {
             showPrinted: true,
             showUnprinted: true
         });
-        setSelected([]);
+        setSelected(new Set());
     };
 
 
 
 
     const handleSelectAllClick = (event) => {
-        if (event.target.checked) {
-            // --- FIX: Map over filteredReceipts, not all receipts ---
-            const newSelecteds = filteredReceipts.map((n) => n.id);
-            setSelected(newSelecteds);
-            return;
-        }
-        setSelected([]);
+        setSelected(event.target.checked ? new Set(filteredReceipts.map(receipt => receipt.id)) : new Set());
     };
 
-    const handleClick = (event, id) => {
-        const selectedIndex = selected.indexOf(id);
-        let newSelected = [];
-        if (selectedIndex === -1) {
-            newSelected = newSelected.concat(selected, id);
-        } else if (selectedIndex === 0) {
-            newSelected = newSelected.concat(selected.slice(1));
-        } else if (selectedIndex === selected.length - 1) {
-            newSelected = newSelected.concat(selected.slice(0, -1));
-        } else if (selectedIndex > 0) {
-            newSelected = newSelected.concat(
-                selected.slice(0, selectedIndex),
-                selected.slice(selectedIndex + 1),
-            );
-        }
-        setSelected(newSelected);
+    const handleClick = (id) => {
+        setSelected(previous => {
+            const next = new Set(previous);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+        });
     };
 
     const handleGenerateReceipts = async () => {
@@ -139,14 +138,14 @@ const ReceiptsView = () => {
             const response = await apiService.generateReceipts(generationDate);
             setSnackbar({ open: true, message: response.data.message, severity: 'success' });
             setShowGenerateDialog(false);
-            fetchReceipts();
+            setRefreshCount(count => count + 1);
         } catch (error) {
             setSnackbar({ open: true, message: 'Failed to generate receipts.', severity: 'error' });
         }
     };
 
     const handlePrintSelected = () => {
-        const receiptsToPrint = receipts.filter(r => selected.includes(r.id));
+        const receiptsToPrint = receipts.filter(r => selected.has(r.id));
         if (receiptsToPrint.length === 0) {
             setSnackbar({ open: true, message: 'No receipts selected to print.', severity: 'warning' });
             return;
@@ -266,12 +265,10 @@ const ReceiptsView = () => {
         setTimeout(() => {
             printWindow.print();
             printWindow.close();
-            apiService.logReceiptPrint({ receipt_ids: selected });
-            fetchReceipts(); // Refresh to show updated print counts
+            apiService.logReceiptPrint({ receipt_ids: [...selected] });
+            setRefreshCount(count => count + 1); // Refresh to show updated print counts
         }, 500);
     };
-
-    const isSelected = (id) => selected.indexOf(id) !== -1;
 
     return (
         <Box sx={{ p: { xs: 1.5, sm: 2, md: 3 } }}>
@@ -299,10 +296,10 @@ const ReceiptsView = () => {
                                 variant="contained"
                                 startIcon={<PrintIcon />}
                                 onClick={handlePrintSelected}
-                                disabled={selected.length === 0}
+                                disabled={selected.size === 0}
                                 sx={{ backgroundColor: 'rgba(255,255,255,0.2)', backdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.3)', color: 'white', borderRadius: '14px', textTransform: 'none', fontWeight: 600, px: { xs: 2, sm: 2.5 }, py: { xs: 1, sm: 1.2 }, width: { xs: '100%', sm: 'auto' }, '&:hover': { backgroundColor: 'rgba(255,255,255,0.3)' }, '&.Mui-disabled': { color: 'rgba(255,255,255,0.45)', borderColor: 'rgba(255,255,255,0.2)' }, transition: 'all 0.25s ease' }}
                             >
-                                Print Selected ({selected.length})
+                                Print Selected ({selected.size})
                             </Button>
                             <Button
                                 variant="contained"
@@ -329,7 +326,7 @@ const ReceiptsView = () => {
                             <PrintIcon sx={{ fontSize: 20 }} />
                             <Box>
                                 <Typography variant="caption" sx={{ opacity: 0.8, display: 'block' }}>Printed</Typography>
-                                <Typography variant="h6" sx={{ fontWeight: 700, lineHeight: 1 }}>{receipts.filter(r => r.print_count > 0).length}</Typography>
+                                <Typography variant="h6" sx={{ fontWeight: 700, lineHeight: 1 }}>{printedCount}</Typography>
                             </Box>
                         </Box>
                         <Box sx={{ width: '1px', height: 32, bgcolor: 'rgba(255,255,255,0.3)', display: { xs: 'none', sm: 'block' } }} />
@@ -340,8 +337,8 @@ const ReceiptsView = () => {
                                 <Typography variant="h6" sx={{ fontWeight: 700, lineHeight: 1 }}>{filteredReceipts.length}</Typography>
                             </Box>
                         </Box>
-                        {selected.length > 0 && (
-                            <Chip label={`${selected.length} selected`} size="small" sx={{ bgcolor: 'rgba(255,255,255,0.2)', color: 'white', fontWeight: 700, border: '1px solid rgba(255,255,255,0.35)' }} />
+                        {selected.size > 0 && (
+                            <Chip label={`${selected.size} selected`} size="small" sx={{ bgcolor: 'rgba(255,255,255,0.2)', color: 'white', fontWeight: 700, border: '1px solid rgba(255,255,255,0.35)' }} />
                         )}
                     </Box>
                 </Box>
@@ -408,8 +405,8 @@ const ReceiptsView = () => {
                             <TableCell padding="checkbox">
                                 <Checkbox
                                     // --- FIX: Base logic on filteredReceipts ---
-                                    indeterminate={selected.length > 0 && selected.length < filteredReceipts.length}
-                                    checked={filteredReceipts.length > 0 && selected.length === filteredReceipts.length}
+                                    indeterminate={selected.size > 0 && selected.size < filteredReceipts.length}
+                                    checked={filteredReceipts.length > 0 && selected.size === filteredReceipts.length}
                                     onChange={handleSelectAllClick}
                                 />
                             </TableCell>
@@ -420,32 +417,43 @@ const ReceiptsView = () => {
                             <TableCell>Last Printed</TableCell>
                         </TableRow>
                     </TableHead>
-                    <TableBody>
+                    <TableBody ref={rows.anchorRef} sx={{ overflowAnchor: 'none' }}>
                         {filteredReceipts.length > 0 ? (
-                            filteredReceipts.map((row) => {
-                                const isItemSelected = isSelected(row.id);
-                                const isPrinted = row.print_count > 0;
-                                return (
-                                    <TableRow
-                                        hover
-                                        onClick={(event) => handleClick(event, row.id)}
-                                        role="checkbox"
-                                        aria-checked={isItemSelected}
-                                        tabIndex={-1}
-                                        key={row.id}
-                                        selected={isItemSelected}
-                                    >
-                                        <TableCell padding="checkbox">
-                                            <Checkbox checked={isItemSelected} />
-                                        </TableCell>
-                                        <TableCell>{row.receipt_number ?? '—'}</TableCell>
-                                        <TableCell>{row.customer_name}</TableCell>
-                                        <TableCell>{row.billing_date}</TableCell>
-                                        <TableCell>{row.print_count}</TableCell>
-                                        <TableCell>{row.last_printed_date}</TableCell>
-                                    </TableRow>
-                                );
-                            })
+                            <>
+                                {rows.padTop > 0 && (
+                                    <tr aria-hidden="true" style={{ height: rows.padTop }}><td colSpan={6} style={{ padding: 0, border: 0 }} /></tr>
+                                )}
+                                {rows.items.map(({ index, key }) => {
+                                    const row = filteredReceipts[index];
+                                    if (!row) return null;
+                                    const isItemSelected = selected.has(row.id);
+                                    return (
+                                        <TableRow
+                                            hover
+                                            onClick={() => handleClick(row.id)}
+                                            role="checkbox"
+                                            aria-checked={isItemSelected}
+                                            tabIndex={-1}
+                                            key={key}
+                                            data-index={index}
+                                            ref={rows.virtualizer.measureElement}
+                                            selected={isItemSelected}
+                                        >
+                                            <TableCell padding="checkbox">
+                                                <Checkbox checked={isItemSelected} />
+                                            </TableCell>
+                                            <TableCell>{row.receipt_number ?? '—'}</TableCell>
+                                            <TableCell>{row.customer_name}</TableCell>
+                                            <TableCell>{row.billing_date}</TableCell>
+                                            <TableCell>{row.print_count}</TableCell>
+                                            <TableCell>{row.last_printed_date}</TableCell>
+                                        </TableRow>
+                                    );
+                                })}
+                                {rows.padBottom > 0 && (
+                                    <tr aria-hidden="true" style={{ height: rows.padBottom }}><td colSpan={6} style={{ padding: 0, border: 0 }} /></tr>
+                                )}
+                            </>
                         ) : (
                             <TableRow>
                                 <TableCell colSpan={6} sx={{ textAlign: 'center', py: 4 }}>

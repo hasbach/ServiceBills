@@ -30,8 +30,10 @@ def test_upstream_sync_skips_without_module(app, client, monkeypatch):
     _enable_automation(app, tid)
     _set_overrides(app, "job-up", {"upstream_sync": False})
     calls = []
-    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_status",
-                        lambda p, u: (calls.append(u), (True, {"status": "online", "expiry": None}))[1])
+    def scrape(provider, usernames):
+        calls.append(usernames)
+        return {name: (True, {"status": "online", "expiry": None}) for name in usernames}
+    monkeypatch.setattr(appmod.upstream_portal, "get_subscriber_statuses", scrape)
     with app.app_context():
         appmod.auto_sync_upstream_status_for_tenant(tid)
     assert calls == []

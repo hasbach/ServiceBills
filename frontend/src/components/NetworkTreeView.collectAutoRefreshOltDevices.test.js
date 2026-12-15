@@ -12,9 +12,37 @@ jest.mock('../context/AppContext', () => ({
     useAppContext: () => ({ setSnackbar: () => {}, user: null }),
 }));
 
-import { collectAutoRefreshOltDevices } from './NetworkTreeView';
+import { collectAutoRefreshOltDevices, autoRefreshPeriod } from './NetworkTreeView';
 
 describe('collectAutoRefreshOltDevices', () => {
+    it('skips fresh devices and keeps stale or invalid timestamps', () => {
+        const now = Date.parse('2026-12-14T12:00:00Z');
+        const devices = [
+            { id: 1, last_result_at: '2026-12-14 11:59:00' },
+            { id: 2, lastLocateAt: '2026-12-14 11:59:00' },
+            { id: 3, last_result_at: '2026-12-14 11:40:00' },
+            { id: 4, last_result_at: 'invalid' },
+        ].map(d => ({ ...d, device_type: 'vsol_olt' }));
+        expect(collectAutoRefreshOltDevices(devices, {}, autoRefreshPeriod('agent'), now)
+            .map(d => d.id)).toEqual([3, 4]);
+    });
+
+    it.each(['direct', 'agent'])('keeps the previous tick’s result eligible in %s mode', (mode) => {
+        const now = Date.parse('2026-12-14T12:00:00Z');
+        const period = autoRefreshPeriod(mode);
+        const previous = new Date(now - period + 20_000).toISOString().slice(0, 19).replace('T', ' ');
+        const devices = [
+            { id: 1, device_type: 'vsol_olt', last_result_at: previous },
+            { id: 2, device_type: 'vsol_olt', last_result_at: '2026-12-14 11:59:00' },
+        ];
+        expect(collectAutoRefreshOltDevices(devices, {}, period, now)).toEqual([devices[0]]);
+    });
+
+    it('uses fifteen minutes for agents and five for direct mode', () => {
+        expect(autoRefreshPeriod('agent')).toBe(15 * 60 * 1000);
+        expect(autoRefreshPeriod('direct')).toBe(5 * 60 * 1000);
+    });
+
     it('returns [] for an empty tree', () => {
         expect(collectAutoRefreshOltDevices([], {})).toEqual([]);
     });

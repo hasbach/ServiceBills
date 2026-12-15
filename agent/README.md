@@ -1,5 +1,17 @@
 # ServiceBills network agent
 
+## Release notes for 1.4.0
+
+Customer location checks reuse the same OLT's successful ONU inventory for
+90 seconds. The MAC and interface tables are still read on every check.
+Stop the agent, manually copy both `agent/servicebills_agent.py` and
+`vsol_olt.py` from this release into their matching paths (the connector
+goes one directory above `agent/`), then restart. Check Settings for version
+1.4.0 and matching connector fingerprints. Older agents still work with the
+cloud. The new agent requires the updated connector.
+
+## Overview
+
 A small standalone program that runs on a tenant's own LAN and performs
 device checks the cloud cannot: the CCR and OLT sit on private addresses
 (`192.168.8.x`) with no inbound route from Render. The agent polls the cloud

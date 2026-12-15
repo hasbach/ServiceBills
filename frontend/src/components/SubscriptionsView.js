@@ -559,7 +559,7 @@ const EnhancedTableToolbar = ({ numSelected, onRenew, onCancel, onDelete, disabl
 };
 
 // --- NEW: Debounced search component to prevent typing lag ---
-const DebouncedSearchInput = ({ value, onChange, ...props }) => {
+export const DebouncedSearchInput = ({ value, onChange, ...props }) => {
     const [localValue, setLocalValue] = useState(value || '');
     const onChangeRef = React.useRef(onChange);
 
@@ -597,6 +597,7 @@ const UPSTREAM_SYNC_ERROR_MESSAGES = {
 
 const SubscriptionsView = ({
     customers,
+    setCustomers,
     pagination,
     subscriptionPlans,
     businessSettings,
@@ -677,7 +678,6 @@ const SubscriptionsView = ({
         }).catch(() => {});
     }, [apiService]);
 
-    const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
     const [editDialogOpen, setEditDialogOpen] = useState(false);
     const [editingCustomer, setEditingCustomer] = useState(null);
     // Snapshot of onu_mac_address as of the moment the edit dialog was opened.
@@ -747,15 +747,6 @@ const SubscriptionsView = ({
     }, []);
     const [selected, setSelected] = useState([]); // Array of customer IDs
     const [bulkActionLoading, setBulkActionLoading] = useState(false);
-
-
-    // Sync debouncedSearchQuery from parent's searchQuery (for backward compatibility)
-    useEffect(() => {
-        const timerId = setTimeout(() => {
-            setDebouncedSearchQuery(searchQuery);
-        }, 100); // Short delay just for UI consistency
-        return () => clearTimeout(timerId);
-    }, [searchQuery]);
 
     // --- NEW: Clear selection when changing view or customers list ---
     useEffect(() => {
@@ -1134,12 +1125,14 @@ const SubscriptionsView = ({
                 whatsapp_notifications_enabled: !customer.whatsapp_notifications_enabled
             });
             setSnackbar({ open: true, message: 'WhatsApp notifications preference updated', severity: 'success' });
-            refetchCustomers();
+            setCustomers(rows => rows.map(row => row.id === customer.id
+                ? { ...row, whatsapp_notifications_enabled: !customer.whatsapp_notifications_enabled }
+                : row));
         } catch (error) {
             console.error('Error toggling WA:', error);
             setSnackbar({ open: true, message: 'Failed to update preference', severity: 'error' });
         }
-    }, [apiService, setSnackbar, refetchCustomers]);
+    }, [apiService, setSnackbar, setCustomers]);
 
     const handleSendWAReminder = useCallback((customerOrId) => {
         const customer = typeof customerOrId === 'object' ? customerOrId : customers.find(c => c.id === customerOrId);
@@ -1199,7 +1192,7 @@ const SubscriptionsView = ({
         try {
             setSnackbar({ open: true, message: 'Preparing export...', severity: 'info' });
             // Fetch all customers matching current filters (per_page=9999)
-            const response = await apiService.fetchCustomers(1, 9999, debouncedSearchQuery, customerSortBy, customerResellerId, statusFilter, false, customerExpiryDay || '');
+            const response = await apiService.fetchCustomers(1, 9999, searchQuery, customerSortBy, customerResellerId, statusFilter, false, customerExpiryDay || '');
             const allCustomers = response.customers || [];
             
             if (allCustomers.length === 0) {
