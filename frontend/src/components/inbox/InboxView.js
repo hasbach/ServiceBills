@@ -59,17 +59,27 @@ const InboxView = ({ openConversationId = null, renderComposer = null, headerExt
     }, [apiService]);
 
     useEffect(() => {
-        const t = setTimeout(loadList, search ? 300 : 0); // debounce typing
-        const i = setInterval(loadList, LIST_POLL_MS);
-        return () => { clearTimeout(t); clearInterval(i); };
+        const poll = () => { if (!document.hidden) loadList(); };
+        const t = setTimeout(poll, search ? 300 : 0); // debounce typing
+        const i = setInterval(poll, LIST_POLL_MS);
+        document.addEventListener('visibilitychange', poll);
+        return () => {
+            clearTimeout(t); clearInterval(i);
+            document.removeEventListener('visibilitychange', poll);
+        };
     }, [loadList, search]);
 
     useEffect(() => {
         setThread(null); setReplyTo(null); setReactTarget(null);
         if (!selectedId) return undefined;
-        loadThread(selectedId, { markRead: true });
-        const i = setInterval(() => loadThread(selectedId, { markRead: true }), THREAD_POLL_MS);
-        return () => clearInterval(i);
+        const poll = () => { if (!document.hidden) loadThread(selectedId, { markRead: true }); };
+        poll();
+        const i = setInterval(poll, THREAD_POLL_MS);
+        document.addEventListener('visibilitychange', poll);
+        return () => {
+            clearInterval(i);
+            document.removeEventListener('visibilitychange', poll);
+        };
     }, [selectedId, loadThread]);
 
     const act = async (fn, okMsg) => {

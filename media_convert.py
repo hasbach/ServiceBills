@@ -8,6 +8,8 @@
 ffmpeg is a system binary (installed in the Dockerfile). Always invoked with
 an argument list (never a shell), a timeout, and private temp files.
 """
+from functools import lru_cache
+
 import io
 import os
 import shutil
@@ -28,6 +30,7 @@ class ConversionError(Exception):
     pass
 
 
+@lru_cache(maxsize=1)
 def ffmpeg_available():
     return shutil.which("ffmpeg") is not None
 

@@ -180,12 +180,19 @@ const MainApp = ({
     useEffect(() => {
         if (!hasRole('admin') || !hasModule('whatsapp')) return undefined;
         let cancelled = false;
-        const poll = () => apiService.fetchInboxSummary()
-            .then(r => { if (!cancelled) setInboxAttention(r.data.needs_attention || 0); })
-            .catch(() => {});
+        const poll = () => {
+            if (document.hidden) return;
+            return apiService.fetchInboxSummary()
+                .then(r => { if (!cancelled) setInboxAttention(r.data.needs_attention || 0); })
+                .catch(() => {});
+        };
         poll();
         const i = setInterval(poll, 20000);
-        return () => { cancelled = true; clearInterval(i); };
+        document.addEventListener('visibilitychange', poll);
+        return () => {
+            cancelled = true; clearInterval(i);
+            document.removeEventListener('visibilitychange', poll);
+        };
     }, [modules]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const restoreRoute = useCallback((location) => {

@@ -68,3 +68,18 @@ def test_missing_ffmpeg_raises_conversion_error(monkeypatch):
     monkeypatch.setattr(media_convert.shutil, "which", lambda name: None)
     with pytest.raises(media_convert.ConversionError):
         media_convert.to_ogg_opus(b"x")
+
+
+@pytest.mark.parametrize("path, expected", [("/usr/bin/ffmpeg", True), (None, False)])
+def test_ffmpeg_availability_cached(monkeypatch, path, expected):
+    from unittest.mock import Mock
+
+    which = Mock(return_value=path)
+    media_convert.ffmpeg_available.cache_clear()
+    monkeypatch.setattr(media_convert.shutil, "which", which)
+    try:
+        assert media_convert.ffmpeg_available() is expected
+        assert media_convert.ffmpeg_available() is expected
+        which.assert_called_once_with("ffmpeg")
+    finally:
+        media_convert.ffmpeg_available.cache_clear()
