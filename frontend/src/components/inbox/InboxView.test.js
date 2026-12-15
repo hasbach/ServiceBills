@@ -58,3 +58,44 @@ test('list edits preserve the active reply and polling refreshes the current lis
         jest.useRealTimers();
     }
 });
+
+
+test('hidden inbox polls pause and visibility refreshes once with listener cleanup', async () => {
+    jest.useFakeTimers();
+    const hidden = jest.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const apiService = {
+        fetchInboxConversations: jest.fn().mockResolvedValue({ data: { conversations: [] } }),
+        fetchInboxMessages: jest.fn().mockResolvedValue({
+            data: { conversation: { id: 1, unread_count: 0 }, messages: [] },
+        }),
+    };
+    useAppContext.mockReturnValue({ apiService });
+    const { unmount } = render(<InboxView openConversationId={1} />);
+    try {
+        await act(async () => { jest.advanceTimersByTime(0); });
+        apiService.fetchInboxConversations.mockClear();
+        apiService.fetchInboxMessages.mockClear();
+        hidden.mockReturnValue(true);
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            jest.advanceTimersByTime(20000);
+        });
+        expect(apiService.fetchInboxConversations).not.toHaveBeenCalled();
+        expect(apiService.fetchInboxMessages).not.toHaveBeenCalled();
+        hidden.mockReturnValue(false);
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+        expect(apiService.fetchInboxConversations).toHaveBeenCalledTimes(1);
+        expect(apiService.fetchInboxMessages).toHaveBeenCalledTimes(1);
+        unmount();
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            jest.advanceTimersByTime(20000);
+        });
+        expect(apiService.fetchInboxConversations).toHaveBeenCalledTimes(1);
+        expect(apiService.fetchInboxMessages).toHaveBeenCalledTimes(1);
+    } finally {
+        unmount();
+        hidden.mockRestore();
+        jest.useRealTimers();
+    }
+});

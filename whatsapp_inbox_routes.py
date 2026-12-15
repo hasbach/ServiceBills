@@ -81,7 +81,7 @@ def register_inbox_routes(app, appmod):
         except (TypeError, ValueError):
             offset = 0
         offset = max(offset, 0)
-        rows = q.order_by(Conv.last_message_at.desc()).offset(offset).limit(PAGE_SIZE + 1).all()
+        rows = q.options(db.selectinload(Conv.customer)).order_by(Conv.last_message_at.desc()).offset(offset).limit(PAGE_SIZE + 1).all()
         return jsonify({'conversations': [c.to_dict() for c in rows[:PAGE_SIZE]], 'has_more': len(rows) > PAGE_SIZE})
 
     @app.route('/api/whatsapp/inbox/conversations/<int:conv_id>/messages', methods=['GET'])
@@ -93,7 +93,7 @@ def register_inbox_routes(app, appmod):
         before = request.args.get('before', type=int)
         if before:
             q = q.filter(Msg.id < before)
-        rows = q.order_by(Msg.id.desc()).limit(THREAD_PAGE + 1).all()
+        rows = q.options(db.selectinload(Msg.sent_by)).order_by(Msg.id.desc()).limit(THREAD_PAGE + 1).all()
         page = list(reversed(rows[:THREAD_PAGE]))
         payload = _conv_payload(conv)
         payload['customer'] = _customer_summary(conv)

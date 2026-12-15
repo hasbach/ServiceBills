@@ -152,3 +152,86 @@ def test_media_headers_nosniff_and_attachment_for_non_media(client, two_tenants,
     assert r.status_code == 200
     assert r.headers.get("X-Content-Type-Options") == "nosniff"
     assert (r.headers.get("Content-Disposition") or "").startswith("attachment")
+
+
+@pytest.mark.parametrize("size", [1, 8])
+@pytest.mark.parametrize("search", ["", "&q=Linked"])
+def test_list_customers_batched_and_payload_unchanged(app, client, two_tenants, size, search):
+    from sqlalchemy import event
+
+    with app.app_context():
+        conv = appmod.db.session.get(appmod.WhatsAppConversation, two_tenants["a1"])
+        tid = conv.tenant_id
+        plan = appmod.SubscriptionPlan(tenant_id=tid, name="P", price=10, billing_cycle="monthly")
+        appmod.db.session.add(plan)
+        appmod.db.session.flush()
+        for i in range(size):
+            customer = appmod.Customer(
+                tenant_id=tid, name=f"Linked {i}", phone=f"96171000{i:03}", address="a",
+                subscription_plan_id=plan.id, subscription_expiry_date=datetime(2027, 1, 1))
+            appmod.db.session.add(customer)
+            appmod.db.session.flush()
+            c = wi.upsert_conversation(appmod, tid, customer.phone, customer.name)
+            c.customer_id = customer.id
+            c.last_message_at = datetime(2026, 1, 1) + timedelta(minutes=i)
+        appmod.db.session.commit()
+        appmod.db.session.expunge_all()
+        query = appmod.WhatsAppConversation.query.filter_by(tenant_id=tid)
+        if search:
+            query = query.filter(appmod.WhatsAppConversation.contact_name.like("%Linked%"))
+        expected = [c.to_dict() for c in query.order_by(appmod.WhatsAppConversation.last_message_at.desc()).all()]
+        appmod.db.session.remove()
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if "FROM customer " in statement or "FROM customer\n" in statement:
+                statements.append(statement)
+
+        event.listen(appmod.db.engine, "before_cursor_execute", capture)
+        try:
+            response = client.get("/api/whatsapp/inbox/conversations?filter=all" + search,
+                                  headers=two_tenants["a"])
+            assert response.status_code == 200
+            assert response.get_json() == {"conversations": expected, "has_more": False}
+            assert len(statements) == 1
+        finally:
+            event.remove(appmod.db.engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize("size", [1, 8])
+def test_thread_senders_batched_and_payload_unchanged(app, client, two_tenants, size):
+    from sqlalchemy import event
+
+    cid = two_tenants["a1"]
+    with app.app_context():
+        conv = appmod.db.session.get(appmod.WhatsAppConversation, cid)
+        for i in range(size):
+            user = appmod.User(tenant_id=conv.tenant_id, username=f"staff_{i}", role="admin")
+            user.set_password("pw")
+            appmod.db.session.add(user)
+            appmod.db.session.flush()
+            appmod.db.session.add(appmod.WhatsAppMessage(
+                tenant_id=conv.tenant_id, conversation_id=cid, direction="out", sender="admin",
+                sent_by_user_id=user.id, msg_type="text", text=f"Reply {i}", status="sent"))
+        appmod.db.session.commit()
+        appmod.db.session.expunge_all()
+        expected = [m.to_dict() for m in appmod.WhatsAppMessage.query.filter_by(
+            conversation_id=cid).order_by(appmod.WhatsAppMessage.id).all()]
+        appmod.db.session.remove()
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(appmod.db.engine, "before_cursor_execute", capture)
+        try:
+            response = client.get(f"/api/whatsapp/inbox/conversations/{cid}/messages",
+                                  headers=two_tenants["a"])
+            assert response.status_code == 200
+            body = response.get_json()
+            assert body["messages"] == expected
+            assert body["has_more"] is False
+            # Auth can also query users; identify the batched sender lookup specifically.
+            assert sum('user.id IN (' in sql or '"user".id IN (' in sql for sql in statements) == 1
+        finally:
+            event.remove(appmod.db.engine, "before_cursor_execute", capture)
