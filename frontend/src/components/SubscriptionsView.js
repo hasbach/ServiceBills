@@ -597,6 +597,7 @@ const UPSTREAM_SYNC_ERROR_MESSAGES = {
 
 const SubscriptionsView = ({
     customers,
+    setCustomers,
     pagination,
     subscriptionPlans,
     businessSettings,
@@ -1134,12 +1135,14 @@ const SubscriptionsView = ({
                 whatsapp_notifications_enabled: !customer.whatsapp_notifications_enabled
             });
             setSnackbar({ open: true, message: 'WhatsApp notifications preference updated', severity: 'success' });
-            refetchCustomers();
+            setCustomers(rows => rows.map(row => row.id === customer.id
+                ? { ...row, whatsapp_notifications_enabled: !customer.whatsapp_notifications_enabled }
+                : row));
         } catch (error) {
             console.error('Error toggling WA:', error);
             setSnackbar({ open: true, message: 'Failed to update preference', severity: 'error' });
         }
-    }, [apiService, setSnackbar, refetchCustomers]);
+    }, [apiService, setSnackbar, setCustomers]);
 
     const handleSendWAReminder = useCallback((customerOrId) => {
         const customer = typeof customerOrId === 'object' ? customerOrId : customers.find(c => c.id === customerOrId);

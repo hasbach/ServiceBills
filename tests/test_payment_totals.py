@@ -70,6 +70,8 @@ def test_totals_visible_to_collector_and_cashier(client):
     for role in ("collector", "cashier"):
         client.post("/api/users", headers=hdr, json={"username": f"t3_{role}", "password": "pw", "role": role})
         body = client.get("/api/payments", headers=_login(client, f"t3_{role}")).get_json()
+        light = client.get("/api/payments/totals", headers=_login(client, f"t3_{role}")).get_json()
+        assert light == {"totals": body["totals"]}
         assert body["totals"]["uncollected"]["amount"] == 30, role
         if role == "collector":
             assert body["totals"]["collected"]["amount"] == 0
@@ -78,3 +80,41 @@ def test_totals_visible_to_collector_and_cashier(client):
         else:
             assert body["totals"]["collected"]["amount"] == 65
             assert body["totals"]["paid"]["amount"] == 90
+
+
+def test_totals_endpoint_skips_serialization_and_matches_filters(client, monkeypatch):
+    hdr = _setup(client, "light_totals")
+    filters = {"status": "unpaid", "search_query": "Cust"}
+    expected = client.get("/api/payments", headers=hdr, query_string=filters).get_json()["totals"]
+
+    def unexpected_serialization(payment):
+        raise AssertionError("totals endpoint must not load/serialize the payment page")
+
+    monkeypatch.setattr(appmod, "_serialize_payment", unexpected_serialization)
+    response = client.get("/api/payments/totals", headers=hdr, query_string=filters)
+    assert response.status_code == 200
+    assert response.get_json() == {"totals": expected}
+    other = make_tenant(client, "Other totals", "other_totals_admin")
+    assert client.get("/api/payments/totals", headers=other).get_json()["totals"]["unpaid"]["count"] == 0
+    assert client.get("/api/payments/totals").status_code == 401
+
+
+def test_single_row_mutations_return_list_payment_shape(client):
+    hdr = _setup(client, "patch_rows")
+    rows = client.get("/api/payments", headers=hdr).get_json()["payments"]
+    payment_id = next(p["id"] for p in rows if not p["paid"] and not p["collected"])
+    for suffix, payload in (("mark_paid", {"action": "collect"}),
+                            ("method", {"method": "whish_transfer", "reference": "abc"}),
+                            ("mark_paid", {"action": "pay"})):
+        response = client.put(f"/api/payments/{payment_id}/{suffix}", headers=hdr, json=payload)
+        assert response.status_code == 200, response.get_data(as_text=True)
+        updated = next(p for p in client.get("/api/payments", headers=hdr).get_json()["payments"]
+                       if p["id"] == payment_id)
+        assert response.get_json()["payment"] == updated
+        assert "message" in response.get_json()
+    gratis_id = next(p["id"] for p in rows if not p["paid"] and p["id"] != payment_id)
+    response = client.put(f"/api/payments/{gratis_id}/mark_gratis", headers=hdr, json={"note": "waived"})
+    assert response.status_code == 200
+    updated = next(p for p in client.get("/api/payments", headers=hdr).get_json()["payments"]
+                   if p["id"] == gratis_id)
+    assert response.get_json()["payment"] == updated
