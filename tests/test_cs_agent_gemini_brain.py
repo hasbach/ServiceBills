@@ -40,7 +40,7 @@ def test_query_gemini_agent_returns_none_without_incoming_text():
 
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_simple_text_reply(mock_search):
+def test_query_gemini_agent_simple_text_reply(mock_search, app):
     """No tool calls -- Gemini answers directly, and we return the same dict
     shape query_elevenlabs_conversational_ai used to return."""
     with patch("google.genai.Client") as MockClient:
@@ -60,11 +60,15 @@ def test_query_gemini_agent_simple_text_reply(mock_search):
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
 @patch("cs_agent_tools.get_customer_status")
-def test_query_gemini_agent_dispatches_tool_call_then_returns_final_text(mock_get_status, mock_search):
+def test_query_gemini_agent_dispatches_tool_call_then_returns_final_text(mock_get_status, mock_search, app):
     """A single function-call turn: Gemini asks for get_customer_status, we
     call the real tool dispatcher, feed the result back, and Gemini's second
     response (no more function calls) becomes the final reply."""
-    mock_get_status.return_value = {"found": True, "balance_due": 25, "expiry_date": "2026-10-01"}
+    def get_status(*args):
+        appmod.Currency.query.first()  # A tool read opens a new transaction.
+        return {"found": True, "balance_due": 25, "expiry_date": "2026-10-01"}
+
+    mock_get_status.side_effect = get_status
 
     fake_function_call = MagicMock()
     fake_function_call.name = "get_customer_status"
@@ -78,7 +82,14 @@ def test_query_gemini_agent_dispatches_tool_call_then_returns_final_text(mock_ge
 
     with patch("google.genai.Client") as MockClient:
         instance = MockClient.return_value
-        instance.models.generate_content.side_effect = [first_response, second_response]
+        responses = iter([first_response, second_response])
+        transactions = []
+
+        def generate_content(**kwargs):
+            transactions.append(appmod.db.session().in_transaction())
+            return next(responses)
+
+        instance.models.generate_content.side_effect = generate_content
 
         result = cs_agent_tools.query_gemini_agent(
             appmod, tenant_id=7, api_key="fake-key",
@@ -88,10 +99,11 @@ def test_query_gemini_agent_dispatches_tool_call_then_returns_final_text(mock_ge
 
     assert result["reply_text"] == "رصيدك المتبقي 25 دولار وبينتهي بـ 2026-10-01."
     mock_get_status.assert_called_once_with(appmod, 7, 42)
+    assert transactions == [False, False]
 
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_falls_back_to_lite_model_on_rate_limit(mock_search):
+def test_query_gemini_agent_falls_back_to_lite_model_on_rate_limit(mock_search, app):
     """A 429 on the primary model retries once on the fallback model instead
     of giving up immediately."""
     rate_limit_error = _fake_api_error(429, "rate limited")
@@ -115,7 +127,7 @@ def test_query_gemini_agent_falls_back_to_lite_model_on_rate_limit(mock_search):
 
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_falls_back_to_lite_model_on_server_overload(mock_search):
+def test_query_gemini_agent_falls_back_to_lite_model_on_server_overload(mock_search, app):
     """A 503 ("high demand") on the primary model also retries on the
     fallback model -- confirmed live in production: gemini-flash-latest
     returned a 503 and the reply silently degraded to the rule-based
@@ -142,7 +154,7 @@ def test_query_gemini_agent_falls_back_to_lite_model_on_server_overload(mock_sea
 
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_falls_back_to_lite_model_on_deadline_exceeded(mock_search):
+def test_query_gemini_agent_falls_back_to_lite_model_on_deadline_exceeded(mock_search, app):
     """A 504 ("deadline expired") on the primary model also retries on the
     fallback model -- also confirmed live in production, same gap as the 503
     case above."""
@@ -167,7 +179,7 @@ def test_query_gemini_agent_falls_back_to_lite_model_on_deadline_exceeded(mock_s
 
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_returns_none_on_non_retryable_error(mock_search):
+def test_query_gemini_agent_returns_none_on_non_retryable_error(mock_search, app):
     """A genuinely non-retryable error (e.g. 400 bad request) returns None
     immediately -- caller falls back to the rule-based processor, no retry
     on the fallback model, since retrying an identical bad request would
@@ -226,7 +238,7 @@ def test_dispatch_gemini_tool_non_numeric_customer_id_returns_error_dict_instead
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
 @patch("cs_agent_tools.get_customer_status")
-def test_query_gemini_agent_roundtrip_budget_is_global_across_model_fallback(mock_get_status, mock_search):
+def test_query_gemini_agent_roundtrip_budget_is_global_across_model_fallback(mock_get_status, mock_search, app):
     """The plan's stated cap ("Tool-call loop cap: 6 round-trips") is a single
     hard total, not a per-model-attempt allowance. This simulates 4 tool
     round-trips on the primary model, then a 429 that switches to the
@@ -290,7 +302,7 @@ def test_query_gemini_agent_roundtrip_budget_is_global_across_model_fallback(moc
 # ---------------------------------------------------------------------------
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_configures_client_http_timeout(mock_search):
+def test_query_gemini_agent_configures_client_http_timeout(mock_search, app):
     """The installed google-genai SDK defaults to NO request timeout at all
     (blocks forever). query_gemini_agent() runs inside a bounded greenlet
     pool (AI_REPLY_GREENLET_POOL in app.py) -- a single hung Gemini
@@ -365,7 +377,7 @@ def test_build_gemini_system_instruction_includes_injection_guard(app, client):
 
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
-def test_query_gemini_agent_wraps_customer_message_in_delimiter(mock_search):
+def test_query_gemini_agent_wraps_customer_message_in_delimiter(mock_search, app):
     """The actual message content handed to Gemini must be wrapped in the
     same delimiter the system instruction tells the model to treat as pure
     data -- otherwise the injection guard has nothing to anchor to."""
@@ -494,7 +506,7 @@ def test_dispatch_gemini_tool_lookup_customer_populates_known_customer_ids(mock_
 @patch("cs_agent_tools.network_diagnostic")
 @patch("cs_agent_tools.lookup_customer")
 def test_query_gemini_agent_end_to_end_lookup_then_status_for_unidentified_sender(
-    mock_lookup, mock_diag, mock_search
+    mock_lookup, mock_diag, mock_search, app
 ):
     """Full query_gemini_agent() loop for an unidentified (customer=None)
     non-admin sender: Gemini calls lookup_customer first, gets a real
@@ -651,7 +663,7 @@ def test_query_gemini_agent_returns_none_and_rolls_back_when_system_instruction_
 
 @patch("cs_agent_tools.search_knowledge_entries", return_value=[])
 @patch("cs_agent_tools.escalate_to_human")
-def test_query_gemini_agent_reports_escalation_when_tool_was_called(mock_escalate, mock_search):
+def test_query_gemini_agent_reports_escalation_when_tool_was_called(mock_escalate, mock_search, app):
     """query_gemini_agent always returned escalate=False, even when Gemini
     really did call escalate_to_human -- so the caller couldn't tell a real
     handoff from a claimed one. It must now report escalate=True plus the

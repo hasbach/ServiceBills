@@ -53,10 +53,19 @@ def test_handle_ai_reply_passes_tts_audio_to_inbox(app, client, monkeypatch, tmp
     _local_storage(monkeypatch, tmp_path)
     hdr = make_tenant(client, "Biz AIV3", "aiv3_admin")
     seed_customer(client, hdr, "70777001", name="Voice Cust")
-    monkeypatch.setattr(cs_agent_tools.requests, "post",
-                        lambda url, **kw: FakeResponse(body={"id": "MEDIA1"} if url.endswith("/media")
-                                                       else {"messages": [{"id": "wamid.VOICE"}]}))
-    monkeypatch.setattr(cs_agent_tools, "synthesize_speech_elevenlabs", lambda *a, **kw: b"ID3-tts-audio")
+    transactions = []
+
+    def send(url, **kwargs):
+        transactions.append(("meta", appmod.db.session().in_transaction()))
+        return FakeResponse(body={"id": "MEDIA1"} if url.endswith("/media")
+                            else {"messages": [{"id": "wamid.VOICE"}]})
+
+    def synthesize(*args, **kwargs):
+        transactions.append(("tts", appmod.db.session().in_transaction()))
+        return b"ID3-tts-audio"
+
+    monkeypatch.setattr(cs_agent_tools.requests, "post", send)
+    monkeypatch.setattr(cs_agent_tools, "synthesize_speech_elevenlabs", synthesize)
     settings = MagicMock()
     settings.access_token = "tok"
     settings.phone_number_id = "PN"
@@ -71,6 +80,7 @@ def test_handle_ai_reply_passes_tts_audio_to_inbox(app, client, monkeypatch, tmp
         assert audio.wa_message_id == "wamid.VOICE"
         assert audio.transcript == result["reply_text"]
         assert appmod.WhatsAppMessage.query.filter_by(sender="ai", msg_type="text").count() == 0
+    assert transactions == [("tts", False), ("meta", False), ("meta", False)]
 
 
 def test_voice_audio_not_stored_when_voice_send_failed(app, client, monkeypatch, tmp_path):

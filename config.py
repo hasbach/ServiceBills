@@ -16,9 +16,11 @@ class Config:
         _db_url = _db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
     SQLALCHEMY_DATABASE_URI = _db_url
     if "postgres" in _db_url:
+        # Self-hosted Postgres: keep WEB_CONCURRENCY x 20 below max_connections
+        # and leave room for other database clients.
         SQLALCHEMY_ENGINE_OPTIONS = {
-            "pool_size": 4,          # Small pool to stay under Supabase's 15-client limit across multiple workers
-            "max_overflow": 2,       # Hard cap preventing connection explosion
+            "pool_size": 10,
+            "max_overflow": 10,
             "pool_timeout": 30,
             "pool_pre_ping": True,
         }
