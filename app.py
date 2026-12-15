@@ -776,6 +776,9 @@ class NetworkAgentJob(db.Model):
     written (see _expire_job_if_stale's docstring); a real Cron Job could
     replace this now, but nothing has needed it enough to be worth the
     change."""
+    __table_args__ = (
+        db.Index('ix_network_agent_job_device_op', 'device_id', 'operation', 'status', 'created_at'),
+    )
     id = db.Column(db.Integer, primary_key=True)
     tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
     device_id = db.Column(db.Integer, db.ForeignKey('network_device.id'), nullable=False)
@@ -959,6 +962,7 @@ class Customer(db.Model):
     __table_args__ = (
         db.UniqueConstraint('tenant_id', 'cpe_mac_address',
                             name='uq_customer_tenant_cpe_mac'),
+        db.Index('ix_customer_reseller_id', 'reseller_id'),
     )
     # In the Customer model, add a property:
     @property
@@ -1603,11 +1607,19 @@ class Payment(db.Model):
     reverted_by = db.relationship('User', foreign_keys=[reverted_by_id])
     refunded_by = db.relationship('User', foreign_keys=[refunded_by_id])
 
+    __table_args__ = (
+        db.Index('ix_payment_tenant_date', tenant_id, date),
+        db.Index('ix_payment_tenant_paid_or_billed', tenant_id, func.coalesce(paid_at, date)),
+        db.Index('ix_payment_tenant_received', tenant_id, func.coalesce(collected_at, paid_at)),
+    )
+
 
 def _signed_payment_amount():
     """SQL: a payment's amount as revenue -- negative for a refund row, which
     gives money back in the month it was paid out (the original payment keeps
     its own month, so a closed month is never rewritten)."""
+    # Keep payment-window COALESCE arguments in index order: (paid_at, date)
+    # for revenue and (collected_at, paid_at) for receipts.
     return db.case((Payment.is_refund.is_(True), -Payment.amount), else_=Payment.amount)
 
 
@@ -2090,6 +2102,7 @@ class SupportTicket(db.Model):
     logs = db.relationship('TicketLog', backref='ticket', lazy=True, cascade="all, delete-orphan")
 
 class TicketLog(db.Model):
+    __table_args__ = (db.Index('ix_ticket_log_ticket_id', 'ticket_id'),)
     id = db.Column(db.Integer, primary_key=True)
     tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
     ticket_id = db.Column(db.Integer, db.ForeignKey('support_ticket.id'), nullable=False)
@@ -7790,7 +7803,11 @@ def get_payments():
             if collector_id is not None:
                 query = query.filter(Payment.collected_by_id == collector_id)
         if collected_date:
-            query = query.filter(func.date(Payment.collected_at) == datetime.strptime(collected_date, '%Y-%m-%d').date())
+            collected_start = datetime.strptime(collected_date, '%Y-%m-%d')
+            query = query.filter(Payment.collected_at >= collected_start)
+            # The last representable day has no next midnight.
+            if collected_start.date() != datetime.max.date():
+                query = query.filter(Payment.collected_at < collected_start + timedelta(days=1))
     if search_query:
         # 🔥 Add search filter (case-insensitive)
         query = query.filter(Customer.name.ilike(f"%{search_query}%"))
