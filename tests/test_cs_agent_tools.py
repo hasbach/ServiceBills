@@ -189,7 +189,7 @@ def test_customer_status(app, client):
     assert "35.5" in data["summary_ar"] or "35.50" in data["summary_ar"]
 
 
-def test_network_diagnostic_creation(app, client):
+def test_network_diagnostic_creation(app, client, monkeypatch):
     """POST /api/cs-agent/tools/network-diagnostic enqueues job and returns diagnostic."""
     headers = auth_headers(client, "admin_diag", "pw123")
     with app.app_context():
@@ -206,7 +206,21 @@ def test_network_diagnostic_creation(app, client):
         cust = appmod.db.session.get(appmod.Customer, cust_id)
         cust.network_device_id = device.id
         appmod.db.session.commit()
+        diagnostic_tenant_id = tenant.id
 
+    # Start another diagnostic while the first is polling its pending job.
+    import cs_agent_tools
+    original_sleep = cs_agent_tools.time.sleep
+    overlapping = {}
+
+    def during_poll(delay):
+        if not overlapping:
+            overlapping['started'] = True
+            overlapping['result'] = cs_agent_tools.network_diagnostic(
+                appmod, diagnostic_tenant_id, cust_id, wait_seconds=0.5)
+        original_sleep(delay)
+
+    monkeypatch.setattr(cs_agent_tools.time, 'sleep', during_poll)
     # Call network diagnostic with wait_seconds=1 (will time out gracefully or return job state)
     res = client.post(
         "/api/cs-agent/tools/network-diagnostic",
@@ -216,12 +230,14 @@ def test_network_diagnostic_creation(app, client):
     assert res.status_code == 200
     data = res.get_json()
     assert "job_id" in data
+    assert overlapping['result']['job_id'] == data['job_id']
     # Verify NetworkAgentJob was created in DB
     with app.app_context():
         job = appmod.db.session.get(appmod.NetworkAgentJob, data["job_id"])
         assert job is not None
         assert job.operation == "secret_status"
         assert job.params == {"pppoe_username": "georges_pppoe"}
+        assert appmod.NetworkAgentJob.query.filter_by(device_id=job.device_id).count() == 1
 
 
 def test_send_payment_link(app, client):

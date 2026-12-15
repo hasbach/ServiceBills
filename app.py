@@ -5730,16 +5730,9 @@ def refresh_agent_mode_network_status_for_tenant(tenant_id):
     for device in devices:
         try:
             for operation in NETWORK_FRESHNESS_BY_DEVICE_TYPE[device.device_type]:
-                outstanding = NetworkAgentJob.query.filter(
-                    NetworkAgentJob.tenant_id == tenant_id,
-                    NetworkAgentJob.device_id == device.id,
-                    NetworkAgentJob.operation == operation,
-                    NetworkAgentJob.status.in_(('pending', 'claimed')),
-                ).first()
+                outstanding = find_outstanding_job(tenant_id, device.id, operation)
                 if outstanding:
-                    _expire_job_if_stale(outstanding)
-                    if outstanding.status in ('pending', 'claimed'):
-                        continue
+                    continue
                 # Commit tenant-wide maintenance with the first job of this refresh.
                 job, error = _create_scheduled_device_job(
                     device, operation, run_tenant_maintenance=(created == 0))
@@ -5752,6 +5745,9 @@ def refresh_agent_mode_network_status_for_tenant(tenant_id):
         except Exception as e:
             db.session.rollback()
             logging.error(f"Scheduled network freshness refresh failed for device {device.id} (tenant {tenant_id}): {e}")
+    # Persist lazy expiry and release lookup locks even when every job was
+    # reused (and no job-creation commit ran).
+    db.session.commit()
     if created:
         logging.info(f"Scheduled network freshness: created {created} job(s) for tenant {tenant_id}")
 
@@ -16745,6 +16741,37 @@ def _prune_scheduled_agent_jobs(tenant_id):
     ).delete(synchronize_session=False)
 
 
+def find_outstanding_job(tenant_id, device_id, operation, params_match=None):
+    """Find live work without loading result payloads; params matching is portable.
+
+    Lock the device until the caller commits its reuse/insert decision on
+    PostgreSQL. SQLite needs a no-op update to acquire its writer lock
+    before the lookup, since it ignores FOR UPDATE.
+    Stale transitions are flushed with the caller's transaction.
+    """
+    from sqlalchemy.orm import defer
+
+    if db.session.get_bind().dialect.name == 'sqlite':
+        NetworkDevice.query.filter_by(tenant_id=tenant_id, id=device_id).update(
+            {NetworkDevice.id: NetworkDevice.id}, synchronize_session=False)
+    else:
+        NetworkDevice.query.filter_by(tenant_id=tenant_id, id=device_id).with_for_update().first()
+    candidates = NetworkAgentJob.query.options(defer(NetworkAgentJob.result)).filter(
+        NetworkAgentJob.tenant_id == tenant_id,
+        NetworkAgentJob.device_id == device_id,
+        NetworkAgentJob.operation == operation,
+        NetworkAgentJob.status.in_(('pending', 'claimed')),
+    ).order_by(NetworkAgentJob.id).all()
+    for job in candidates:
+        if params_match is not None and not params_match(job.params or {}):
+            continue
+        if _mark_job_if_stale(job, datetime.utcnow()):
+            db.session.flush()
+            continue
+        return job
+    return None
+
+
 def _create_device_job(device, operation, params=None, commit=True):
     """Create a job for this device operation.
 
@@ -16772,6 +16799,16 @@ def _create_device_job(device, operation, params=None, commit=True):
     if operation not in permitted:
         return None, 'A {} device cannot perform {}.'.format(
             device.device_type, operation)
+
+    if (_tenant_access_mode() == 'agent'
+            and operation in ('olt_status', 'cpe_locations', 'device_health')):
+        outstanding = find_outstanding_job(
+            device.tenant_id, device.id, operation,
+            lambda p: not p.get('_scheduled'))
+        if outstanding:
+            if commit:
+                db.session.commit()
+            return outstanding, None
 
     # No current_user_obj() helper exists in this codebase; resolve the acting
     # user the same way every other endpoint does. This field is informational
