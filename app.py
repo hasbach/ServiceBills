@@ -5458,7 +5458,7 @@ def send_daily_whatsapp_keepalive_with_context():
 # Never clicks anything on the portal. Two callers as of Phase 3: the
 # staff-triggered manual route (sync_customer_upstream_status below), and the
 # opt-in scheduled automation job (auto_sync_upstream_status_for_tenant) --
-# both route through _sync_customer_upstream_status_core so the concurrency
+# both use the shared semaphore so the concurrency
 # limit applies no matter which one is calling.
 #
 # Phase 3: caps concurrent Playwright/Chromium sessions -- previously
@@ -5546,6 +5546,7 @@ def _sync_customer_upstream_status_core(customer, provider, block=True, timeout=
 # manual route: never suspends/unsuspends anything, only refreshes
 # upstream_last_status/upstream_actual_expiry.
 _UPSTREAM_AUTO_SYNC_MIN_INTERVAL = timedelta(hours=20)
+_UPSTREAM_AUTO_SYNC_BATCH_SIZE = 25
 
 
 def auto_sync_upstream_status_for_tenant(tenant_id):
@@ -5553,7 +5554,7 @@ def auto_sync_upstream_status_for_tenant(tenant_id):
     so a manual re-trigger landing close to this job's own daily Cron Job run
     (or, historically, the old in-process scheduler's restart-driven re-fires)
     doesn't re-sync the same customer many times in one day.
-    Routes every real portal call through _sync_customer_upstream_status_core,
+    Routes bounded provider batches through the shared semaphore,
     so the Playwright concurrency limit applies here exactly as it does for
     the manual button. Never raises -- one customer's failure (portal down,
     timeout) doesn't stop the rest of this tenant's customers, and one
@@ -5572,34 +5573,59 @@ def auto_sync_upstream_status_for_tenant(tenant_id):
     ).filter(
         db.or_(Customer.upstream_last_synced_at.is_(None), Customer.upstream_last_synced_at < cutoff)
     ).all()
+    # Snapshot plain values before rollback expires ORM objects. No lazy loads
+    # (and therefore no pooled DB connection) may occur during browser work.
+    grouped = {}
     for customer in customers:
-        try:
-            provider = UpstreamProvider.query.filter_by(
-                id=customer.upstream_provider_id, tenant_id=tenant_id).first()
-            if not provider:
-                continue
-            # block=True, timeout=None: no HTTP client is waiting on this,
-            # so just wait for the semaphore rather than failing fast.
-            ok, result = _sync_customer_upstream_status_core(customer, provider, block=True, timeout=None)
-            if not ok:
-                logging.warning(f"Auto-sync failed for customer {customer.id} (tenant {tenant_id}): {result}")
-                continue
-            customer.upstream_last_status = result['status']
-            if result['expiry'] is not None:
-                customer.upstream_actual_expiry = result['expiry']
-            customer.upstream_last_synced_at = datetime.utcnow()
-            db.session.commit()
-        except Exception as e:
-            db.session.rollback()
-            logging.error(f"Auto-sync error for customer {customer.id} (tenant {tenant_id}): {e}")
-        finally:
-            # End this customer's transaction on EVERY path. The `continue`
-            # branches above (no provider, failed portal check) used to skip
-            # the commit, so a run where many checks fail kept one transaction
-            # open for hours, holding read locks that blocked a deploy-time
-            # ALTER TABLE business_settings (2026-10-06 incident). No-op after
-            # the success-path commit.
-            db.session.rollback()
+        grouped.setdefault(customer.upstream_provider_id, []).append(
+            (customer.id, customer.upstream_username))
+    providers = {
+        provider.id: SimpleNamespace(
+            id=provider.id, product=provider.product,
+            portal_url=provider.portal_url, portal_username=provider.portal_username,
+            portal_password=provider.portal_password)
+        for provider in UpstreamProvider.query.filter(
+            UpstreamProvider.tenant_id == tenant_id,
+            UpstreamProvider.id.in_(list(grouped)),
+        ).all()
+    }
+    db.session.rollback()
+    for provider_id, linked_customers in grouped.items():
+        provider = providers.get(provider_id)
+        if provider is None:
+            continue
+        adapter = upstream_portal_krypton if provider.product == 'krypton' else upstream_portal
+        for offset in range(0, len(linked_customers), _UPSTREAM_AUTO_SYNC_BATCH_SIZE):
+            chunk = linked_customers[offset:offset + _UPSTREAM_AUTO_SYNC_BATCH_SIZE]
+            try:
+                # Same browser cap as manual sync, released between chunks.
+                _upstream_sync_semaphore.acquire()
+                try:
+                    results = adapter.get_subscriber_statuses(
+                        provider, [username for _, username in chunk])
+                finally:
+                    _upstream_sync_semaphore.release()
+                for customer_id, username in chunk:
+                    ok, result = results[username]
+                    if not ok:
+                        logging.warning(f"Auto-sync failed for customer {customer_id} (tenant {tenant_id}): {result}")
+                        continue
+                    customer = Customer.query.filter_by(id=customer_id, tenant_id=tenant_id).first()
+                    # A manual edit while scraping must not apply another link's result.
+                    if (customer is None or customer.upstream_provider_id != provider_id
+                            or customer.upstream_username != username):
+                        continue
+                    customer.upstream_last_status = result['status']
+                    if result['expiry'] is not None:
+                        customer.upstream_actual_expiry = result['expiry']
+                    customer.upstream_last_synced_at = datetime.utcnow()
+                db.session.commit()
+            except Exception as e:
+                logging.error(f"Auto-sync error for provider {provider_id} (tenant {tenant_id}): {e}")
+            finally:
+                db.session.rollback()
+            # Give waiting manual requests a chance before reacquiring the slot.
+            time.sleep(0)
 
 
 def auto_sync_upstream_status_with_context():
