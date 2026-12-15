@@ -12447,32 +12447,6 @@ def whatsapp_webhook():
                             db.session.rollback()
                             logging.warning(f"WhatsApp inbox: could not schedule media download for {wamid}: {ex_media}")
 
-                        # If voice note or audio, transcribe with ElevenLabs STT
-                        if msg_type in ['audio', 'voice'] and media_payload and settings and settings.access_token:
-                            try:
-                                audio_id = media_payload.get('audio', {}).get('id')
-                                if audio_id:
-                                    cs_stgs = CSAgentSettings.query.filter_by(tenant_id=resolved_tenant_id).first()
-                                    tenant_el_key = cs_stgs.elevenlabs_api_key if cs_stgs else None
-                                    transcript = cs_agent_tools.handle_whatsapp_audio_transcription(
-                                        settings.access_token, audio_id, api_version=settings.api_version or 'v19.0',
-                                        api_key=tenant_el_key
-                                    )
-                                    if transcript:
-                                        msg_text = f"[رسالة صوتية]: {transcript}"
-                                        if inbox_msg is not None:
-                                            try:
-                                                inbox_msg.transcript = transcript
-                                                db.session.commit()
-                                            except Exception as ex_tx:
-                                                db.session.rollback()
-                                                logging.warning(f"WhatsApp inbox: could not save transcript for {wamid}: {ex_tx}")
-                                        logging.info(f"Transcribed WhatsApp audio for {cust_name} (+{sender_phone}): {transcript}")
-                            except Exception as ex_tr:
-                                logging.warning(f"Error transcribing WhatsApp voice note: {ex_tr}")
-
-                        logging.info(f"Incoming WhatsApp reply from {cust_name} (+{sender_phone}): {msg_text}")
-
                         # NOTE: Raw per-message forwarding to forwarding_mobile has been removed.
                         # Notifications are sent exclusively via the approved 'customer_reply_alert'
                         # WhatsApp template and only when the ElevenLabs agent calls escalate_to_human().
@@ -12515,6 +12489,43 @@ def whatsapp_webhook():
                                 db.session.rollback()
                                 logging.error(f"WhatsApp inbox: could not flag conversation for {wamid}: {ex_flag}")
 
+                        tenant_el_key = None
+                        if msg_type in ('audio', 'voice') and media_payload and settings.access_token:
+                            cs_stgs = CSAgentSettings.query.filter_by(tenant_id=resolved_tenant_id).first()
+                            tenant_el_key = cs_stgs.elevenlabs_api_key if cs_stgs else None
+
+                        # Capture primitives for transcription in the task's own session.
+                        def _transcribe_voice(
+                            text=msg_text, audio_id=(media_payload or {}).get('audio', {}).get('id'),
+                            access_token=settings.access_token, api_version=settings.api_version or 'v19.0',
+                            api_key=tenant_el_key,
+                            message_id=inbox_msg.id if inbox_msg is not None else None,
+                            is_voice=msg_type in ('audio', 'voice'), appmod=_appmod
+                        ):
+                            if not is_voice or not audio_id or not access_token:
+                                return text
+                            try:
+                                transcript = cs_agent_tools.handle_whatsapp_audio_transcription(
+                                    access_token, audio_id, api_version=api_version, api_key=api_key)
+                                if transcript:
+                                    text = f"[رسالة صوتية]: {transcript}"
+                                    if message_id is not None:
+                                        try:
+                                            message = appmod.db.session.get(appmod.WhatsAppMessage, message_id)
+                                            if message is not None:
+                                                message.transcript = transcript
+                                                appmod.db.session.commit()
+                                        except Exception:
+                                            appmod.db.session.rollback()
+                                            logging.exception("WhatsApp inbox: could not save transcript")
+                            except Exception:
+                                logging.exception("Error transcribing WhatsApp voice note")
+                            return text
+
+                        if not (ai_will_run and not is_forwarding_mobile_reply and not ai_paused):
+                            msg_text = _transcribe_voice()
+                        logging.info(f"Incoming WhatsApp reply from {cust_name} (+{sender_phone}): {msg_text}")
+
                         ticket = None
                         if ai_will_run and not is_forwarding_mobile_reply and not ai_paused:
                             # 3a. CS AI Agent handles the message autonomously.
@@ -12540,9 +12551,11 @@ def whatsapp_webhook():
                                 def _run_ai_reply(
                                     appmod=_appmod, tenant_id=_tenant_id, sender=_sender,
                                     customer_id=_customer_id, text=_text, is_voice=_is_voice,
-                                    settings_id=_settings_id, inbox_message_id=_inbox_message_id
+                                    settings_id=_settings_id, inbox_message_id=_inbox_message_id,
+                                    transcribe_voice=_transcribe_voice
                                 ):
                                     try:
+                                        text = transcribe_voice()
                                         stgs = appmod.db.session.get(appmod.WhatsAppSettings, settings_id)
                                         cust = (appmod.db.session.get(appmod.Customer, customer_id)
                                                 if customer_id is not None else None)
@@ -12597,36 +12610,52 @@ def whatsapp_webhook():
                                         "your message will be redirected to customer services team, they will respond in minutes, thank you.\n\n"
                                         "سيتم تحويل رسالتك الى قسم خدمة الزبائن, يقومون بالرد خلال دقائق, شكرا لكم"
                                     )
-                                    api_version = settings.api_version or 'v19.0'
-                                    url_reply = f'https://graph.facebook.com/{api_version}/{settings.phone_number_id}/messages'
-                                    headers_reply = {
-                                        'Authorization': f'Bearer {settings.access_token}',
-                                        'Content-Type': 'application/json',
-                                    }
-                                    payload_reply = {
-                                        'messaging_product': 'whatsapp',
-                                        'to': sender_phone,
-                                        'type': 'text',
-                                        'text': {'body': reply_text}
-                                    }
-                                    try:
-                                        res_rep = requests.post(url_reply, json=payload_reply, headers=headers_reply, timeout=10)
-                                        if res_rep.ok:
-                                            logging.info(f"Sent fallback canned reply to +{sender_phone}.")
-                                            if inbox_conv is not None:
-                                                try:
-                                                    _w = ((res_rep.json() or {}).get('messages') or [{}])[0].get('id')
-                                                    whatsapp_inbox.record_outbound(
-                                                        _appmod, inbox_conv, sender='system', msg_type='text',
-                                                        text=reply_text, wa_message_id=_w)
-                                                    db.session.commit()
-                                                except Exception as ex_rec:
-                                                    db.session.rollback()
-                                                    logging.warning(f"WhatsApp inbox: could not record canned reply: {ex_rec}")
-                                        else:
-                                            logging.warning(f"Could not send fallback canned reply to +{sender_phone}: {res_rep.text}")
-                                    except Exception as ex_rep:
-                                        logging.error(f"Error sending fallback canned reply: {ex_rep}")
+                                    def _send_canned_reply(
+                                        settings_id=settings.id, tenant_id=resolved_tenant_id,
+                                        conv_id=inbox_conv.id if inbox_conv is not None else None,
+                                        sender=sender_phone, reply_text=reply_text, appmod=_appmod
+                                    ):
+                                        stgs = appmod.db.session.get(appmod.WhatsAppSettings, settings_id)
+                                        conv = (appmod.db.session.get(appmod.WhatsAppConversation, conv_id)
+                                                if conv_id is not None else None)
+                                        if stgs is None or stgs.tenant_id != tenant_id:
+                                            return
+                                        if conv is not None and conv.tenant_id != tenant_id:
+                                            return
+                                        api_version = stgs.api_version or 'v19.0'
+                                        url_reply = f'https://graph.facebook.com/{api_version}/{stgs.phone_number_id}/messages'
+                                        headers_reply = {
+                                            'Authorization': f'Bearer {stgs.access_token}',
+                                            'Content-Type': 'application/json',
+                                        }
+                                        payload_reply = {
+                                            'messaging_product': 'whatsapp',
+                                            'to': sender,
+                                            'type': 'text',
+                                            'text': {'body': reply_text}
+                                        }
+                                        try:
+                                            res_rep = requests.post(url_reply, json=payload_reply, headers=headers_reply, timeout=10)
+                                            if res_rep.ok:
+                                                logging.info(f"Sent fallback canned reply to +{sender}.")
+                                                if conv is not None:
+                                                    try:
+                                                        _w = ((res_rep.json() or {}).get('messages') or [{}])[0].get('id')
+                                                        appmod.db.session.refresh(conv)
+                                                        whatsapp_inbox.record_outbound(
+                                                            appmod, conv, sender='system', msg_type='text',
+                                                            text=reply_text, wa_message_id=_w)
+                                                        appmod.db.session.commit()
+                                                    except Exception as ex_rec:
+                                                        appmod.db.session.rollback()
+                                                        logging.warning(f"WhatsApp inbox: could not record canned reply: {ex_rec}")
+                                            else:
+                                                logging.warning(f"Could not send fallback canned reply to +{sender}: {res_rep.text}")
+                                        except Exception as ex_rep:
+                                            logging.error(f"Error sending fallback canned reply: {ex_rep}")
+
+                                    whatsapp_inbox.run_background(
+                                        app, _send_canned_reply, pool=whatsapp_inbox.media_pool())
 
         except Exception as e:
             logging.error(f"Error processing WhatsApp webhook: {e}")
