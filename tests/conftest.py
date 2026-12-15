@@ -5,6 +5,10 @@ import pytest
 from app import app as flask_app, db, User, Tenant
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "postgres: requires a PostgreSQL test database")
+
+
 @pytest.fixture
 def app():
     flask_app.config.update(TESTING=True, SQLALCHEMY_DATABASE_URI="sqlite:///:memory:")
