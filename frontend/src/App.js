@@ -37,7 +37,6 @@ import { AppContextProvider, useAppContext, apiService } from './context/AppCont
 import DashboardView from './components/DashboardView.js';
 import SubscriptionsView from './components/SubscriptionsView.js';
 import PaymentsView from './components/PaymentsView.js';
-import SettingsView from './components/SettingsView.js';
 import SubscriptionPlansView from './components/SubscriptionPlansView.js';
 import ReceiptsView from './components/ReceiptsView.js';
 import LoginView from './components/LoginView.js';
@@ -50,22 +49,25 @@ import PublicPaymentView from './components/PublicPaymentView.js';
 import PublicTenantPayView from './components/PublicTenantPayView.js';
 import ResetPasswordView from './components/ResetPasswordView.js';
 import BillingView from './components/BillingView.js';
-import SuperAdminView from './components/SuperAdminView.js';
 import LandingView from './components/LandingView.js';
 import TermsView from './components/TermsView.js';
 import ServiceManagementView from './components/ServiceManagementView.js';
-import FinanceView from './components/FinanceView.js';
-import MessagingView from './components/MessagingView.js';
 import UpstreamProviderManagementView from './components/UpstreamProviderManagementView.js';
 import NetworkDeviceManagementView from './components/NetworkDeviceManagementView.js';
-import NetworkTreeView from './components/NetworkTreeView.js';
 import OAuthConsentView from './components/OAuthConsentView.js';
-import CSAgentVoiceTest from './components/CSAgentVoiceTest.js';
 import ErrorBoundary from './components/ErrorBoundary.js';
 
+// CRA's homepage "./" resolves chunks relative to the URL. Keep SPA paths
+// at the root or a single segment without a trailing slash.
 const ReportsView = lazy(() => import('./components/ReportsView.js'));
 const EnhancedReportsView = lazy(() => import('./components/EnhancedReportsView.js'));
 const NetworkMapPage = lazy(() => import('./components/NetworkMapPage.js'));
+const NetworkTreeView = lazy(() => import('./components/NetworkTreeView.js'));
+const FinanceView = lazy(() => import('./components/FinanceView.js'));
+const MessagingView = lazy(() => import('./components/MessagingView.js'));
+const SettingsView = lazy(() => import('./components/SettingsView.js'));
+const CSAgentVoiceTest = lazy(() => import('./components/CSAgentVoiceTest.js'));
+const SuperAdminView = lazy(() => import('./components/SuperAdminView.js'));
 
 // ── Navigation config ────────────────────────────────────────────────────────
 const NAV_ITEMS = [
@@ -537,7 +539,11 @@ const AppContent = () => {
 
     // Platform operators get the cross-tenant admin console, not the tenant app.
     if (isSuperadmin) {
-        return <SuperAdminView />;
+        return (
+            <Suspense fallback={<CircularProgress aria-label="Loading page" />}>
+                <SuperAdminView />
+            </Suspense>
+        );
     }
 
     // --- FIX: Show loader while loading is true, even after authentication ---

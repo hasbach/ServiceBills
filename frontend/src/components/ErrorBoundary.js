@@ -1,6 +1,8 @@
 import React from 'react';
 import { Box, Typography, Button, Paper } from '@mui/material';
 
+const CHUNK_RELOAD_KEY = 'servicebills:chunk-reload-attempted';
+
 class ErrorBoundary extends React.Component {
     constructor(props) {
         super(props);
@@ -13,6 +15,16 @@ class ErrorBoundary extends React.Component {
 
     componentDidCatch(error, errorInfo) {
         console.error("ErrorBoundary caught an error:", error, errorInfo);
+        if (error?.name !== 'ChunkLoadError' && error?.code !== 'CSS_CHUNK_LOAD_FAILED') return;
+
+        try {
+            if (window.sessionStorage.getItem(CHUNK_RELOAD_KEY)) return;
+            window.sessionStorage.setItem(CHUNK_RELOAD_KEY, 'true');
+        } catch {
+            // Keep the manual recovery controls when storage is unavailable.
+            return;
+        }
+        this.handleReload();
     }
 
     handleReload = () => {
