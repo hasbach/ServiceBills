@@ -13605,7 +13605,7 @@ def _locked_payment_day(payments):
     return None
 
 
-def _cash_flow_entries(win_start, win_end, settings):
+def _cash_flow_entries(win_start, win_end, settings, *, balance_only=False):
     """Every money movement whose raw timestamp falls in [win_start, win_end)
     (naive UTC, deliberately a day wider than needed on each side), as
     (channel, direction, category, local_date, amount, time_str, description,
@@ -13624,93 +13624,119 @@ def _cash_flow_entries(win_start, win_end, settings):
     they were paid from (collected_via, set by refund_payment). A bill settled from existing
     credit, gratis and reverted payments are not money moving at all.
     Everything else follows its own paid_via (NULL = cash). Each DayClose adds
-    an over/short adjustment per account on its day."""
+    an over/short adjustment per account on its day.
+
+    balance_only selects scalar columns and leaves display fields empty,
+    retaining the same movement rules for the running balance pass."""
+    # Historical balances use the same classification and date rules, but only
+    # scalar columns: no entities, relationships, descriptions or time strings.
+    def rows(model, *filters):
+        query = tenant_query(model).filter(*filters)
+        if balance_only:
+            columns = {
+                Payment: ('collected_at', 'paid_at', 'amount', 'fx_rate_to_reporting',
+                          'is_refund', 'collected_via', 'collected_by_id', 'received_by_id', 'pre_payment'),
+                ResellerPayment: ('date', 'paid_via', 'amount'),
+                Expense: ('date', 'paid_via', 'amount', 'employee_id'),
+                SupplierPayment: ('payment_date', 'paid_via', 'amount'),
+                SalaryPayment: ('payment_date', 'amount'),
+                CashEntry: ('date', 'account', 'amount', 'created_at'),
+                AccountTransfer: ('date', 'from_account', 'to_account', 'amount', 'created_at'),
+                UpstreamProviderPayment: ('date', 'paid_via', 'amount'),
+                DayClose: ('day', 'expected_cash', 'counted_cash', 'expected_whish', 'counted_whish'),
+            }[model]
+            return query.with_entities(*(getattr(model, col) for col in columns)).all()
+        if model is Payment:
+            query = query.options(db.joinedload(Payment.customer))
+        return query.all()
+
     def local_day(dt, calendar=False):
         return _local_day(settings, dt, calendar)
 
     def stamp(dt, calendar=False):
-        return _local_stamp(settings, dt, calendar)
+        return '' if balance_only else _local_stamp(settings, dt, calendar)
 
     def channel(paid_via):
         return 'whish' if paid_via == 'whish' else 'cash'
 
     out = []
     when = func.coalesce(Payment.collected_at, Payment.paid_at)
-    payments = tenant_query(Payment).filter(
+    payments = rows(Payment,
         Payment.paid == True,
         Payment.is_gratis == False,
         _payment_not_reverted(),
         Payment.settled_from_credit.isnot(True),
         when >= win_start, when < win_end,
-    ).options(db.joinedload(Payment.customer)).all()
+    )
     for p in payments:
         t = p.collected_at or p.paid_at
         amount = p.amount * float(p.fx_rate_to_reporting)
-        name = p.customer.name if p.customer else 'Unknown customer'
+        name = '' if balance_only else p.customer.name if p.customer else 'Unknown customer'
         made = p.paid_at
         if p.is_refund:
             ch = 'whish' if p.collected_via in _WHISH_VIA else 'cash'
-            out.append((ch, 'out', 'Customer refunds', local_day(t), amount, stamp(t), f"Refund to {name}", made))
+            out.append((ch, 'out', 'Customer refunds', local_day(t), amount, stamp(t), '' if balance_only else f"Refund to {name}", made))
         elif p.collected_via in _WHISH_VIA:
             how = 'payment link' if p.collected_via == 'whish' else 'transfer'
             out.append(('whish', 'in', 'Customer payments', local_day(t), amount, stamp(t),
-                        f"{name} (Whish {how})", made))
+                        '' if balance_only else f"{name} (Whish {how})", made))
         elif p.collected_via is None and (p.collected_by_id or p.received_by_id or p.pre_payment):
             out.append(('cash', 'in', 'Customer payments', local_day(t), amount, stamp(t), name, made))
 
-    for rp in tenant_query(ResellerPayment).filter(
+    for rp in rows(ResellerPayment,
             ResellerPayment.type == 'payment_received',
-            ResellerPayment.date >= win_start, ResellerPayment.date < win_end).all():
-        name = rp.reseller.name if rp.reseller else 'Unknown reseller'
+            ResellerPayment.date >= win_start, ResellerPayment.date < win_end):
+        name = '' if balance_only else rp.reseller.name if rp.reseller else 'Unknown reseller'
         out.append((channel(rp.paid_via), 'in', 'Reseller collections', local_day(rp.date), float(rp.amount),
                     stamp(rp.date), name, rp.date))
 
-    for e in tenant_query(Expense).filter(
-            Expense.is_credit == False, Expense.date >= win_start, Expense.date < win_end).all():
+    for e in rows(Expense,
+            Expense.is_credit == False, Expense.date >= win_start, Expense.date < win_end):
         cat = 'Payroll' if e.employee_id else 'Expenses'
-        label = e.category.name if e.category else 'Expense'
-        desc = f"{label}: {e.description}" if e.description else label
+        label = '' if balance_only else e.category.name if e.category else 'Expense'
+        desc = f"{label}: {e.description}" if not balance_only and e.description else label
         out.append((channel(e.paid_via), 'out', cat, local_day(e.date, True), float(e.amount),
                     stamp(e.date, True), desc, None))
 
-    for sp in tenant_query(SupplierPayment).filter(
-            SupplierPayment.payment_date >= win_start, SupplierPayment.payment_date < win_end).all():
-        name = sp.supplier.name if sp.supplier else 'Unknown supplier'
-        desc = f"{name}: {sp.reference_note}" if sp.reference_note else name
+    for sp in rows(SupplierPayment,
+            SupplierPayment.payment_date >= win_start, SupplierPayment.payment_date < win_end):
+        name = '' if balance_only else sp.supplier.name if sp.supplier else 'Unknown supplier'
+        desc = f"{name}: {sp.reference_note}" if not balance_only and sp.reference_note else name
         out.append((channel(sp.paid_via), 'out', 'Supplier payments', local_day(sp.payment_date, True),
                     float(sp.amount), stamp(sp.payment_date, True), desc, None))
 
     # Legacy payroll rows from before payroll moved onto Expense (see get_expenses).
-    for sal in tenant_query(SalaryPayment).filter(
-            SalaryPayment.payment_date >= win_start, SalaryPayment.payment_date < win_end).all():
-        name = sal.employee.name if sal.employee else 'Unknown employee'
+    for sal in rows(SalaryPayment,
+            SalaryPayment.payment_date >= win_start, SalaryPayment.payment_date < win_end):
+        name = '' if balance_only else sal.employee.name if sal.employee else 'Unknown employee'
         out.append(('cash', 'out', 'Payroll', local_day(sal.payment_date, True), float(sal.amount),
                     stamp(sal.payment_date, True), name, None))
 
-    for ce in tenant_query(CashEntry).filter(CashEntry.date >= win_start, CashEntry.date < win_end).all():
+    for ce in rows(CashEntry, CashEntry.date >= win_start, CashEntry.date < win_end):
         out.append((channel(ce.account), 'in', 'Manual cash-in', local_day(ce.date, True), float(ce.amount),
-                    stamp(ce.date, True), ce.reason, ce.created_at))
+                    stamp(ce.date, True), '' if balance_only else ce.reason, ce.created_at))
 
-    for tr in tenant_query(AccountTransfer).filter(
-            AccountTransfer.date >= win_start, AccountTransfer.date < win_end).all():
+    for tr in rows(AccountTransfer,
+            AccountTransfer.date >= win_start, AccountTransfer.date < win_end):
         src, dst = channel(tr.from_account), channel(tr.to_account)
         ld, ts, amt = local_day(tr.date, True), stamp(tr.date, True), float(tr.amount)
-        out.append((src, 'out', f"Transfer to {dst.capitalize()}", ld, amt, ts, tr.note or '', tr.created_at))
-        out.append((dst, 'in', f"Transfer from {src.capitalize()}", ld, amt, ts, tr.note or '', tr.created_at))
+        out.append((src, 'out', '' if balance_only else f"Transfer to {dst.capitalize()}", ld, amt, ts, '' if balance_only else (tr.note or ''), tr.created_at))
+        out.append((dst, 'in', '' if balance_only else f"Transfer from {src.capitalize()}", ld, amt, ts, '' if balance_only else (tr.note or ''), tr.created_at))
 
-    for up in tenant_query(UpstreamProviderPayment).filter(
+    for up in rows(UpstreamProviderPayment,
             UpstreamProviderPayment.type == 'balance_topup',
-            UpstreamProviderPayment.date >= win_start, UpstreamProviderPayment.date < win_end).all():
-        name = up.upstream_provider.name if up.upstream_provider else 'Upstream'
+            UpstreamProviderPayment.date >= win_start, UpstreamProviderPayment.date < win_end):
+        name = '' if balance_only else up.upstream_provider.name if up.upstream_provider else 'Upstream'
         out.append((channel(up.paid_via), 'out', 'Upstream top-ups', local_day(up.date), float(up.amount),
                     stamp(up.date), name, up.date))
 
     # Day-close over/short adjustments (real money, so they count in totals).
-    for dc in tenant_query(DayClose).filter(
-            DayClose.day >= win_start.date(), DayClose.day <= win_end.date()).all():
-        desc = dc.note or 'Cash count'
-        ts = stamp(dc.closed_at) if dc.closed_at else dc.day.isoformat()
-        for ch, diff in (('cash', dc.cash_diff), ('whish', dc.whish_diff)):
+    for dc in rows(DayClose,
+            DayClose.day >= win_start.date(), DayClose.day <= win_end.date()):
+        desc = '' if balance_only else (dc.note or 'Cash count')
+        ts = '' if balance_only else (stamp(dc.closed_at) if dc.closed_at else dc.day.isoformat())
+        for ch, diff in (('cash', round(float(dc.counted_cash) - float(dc.expected_cash), 4)),
+                         ('whish', round(float(dc.counted_whish) - float(dc.expected_whish), 4))):
             if abs(diff) >= 0.00005:
                 out.append((ch, 'in' if diff > 0 else 'out', _ADJUSTMENT_CATEGORY, dc.day, abs(diff), ts, desc, None))
     return out
@@ -13731,12 +13757,21 @@ def _cash_flow_for_day(day, settings):
     opening_whish = float((settings.whish_opening_amount if settings else None) or 0)
     first = min(opening_date, day) if has_opening else day
     # One day of slack on each side covers the local/UTC shift either way.
-    win_start = datetime.combine(first - timedelta(days=1), datetime.min.time())
+    win_start = datetime.combine(day - timedelta(days=1), datetime.min.time())
     win_end = datetime.combine(day + timedelta(days=2), datetime.min.time())
 
     sections = {(ch, d): {c: [] for c in (_CASH_IN_CATEGORIES if d == 'in' else _CASH_OUT_CATEGORIES)}
                 for ch in ('cash', 'whish') for d in ('in', 'out')}
     before = {'cash': 0.0, 'whish': 0.0}  # net since the opening date, up to (not including) `day`
+    if has_opening and opening_date < day:
+        history_start = datetime.combine(first - timedelta(days=1), datetime.min.time())
+        # The overlapping slack handles instants on either side of local
+        # midnight. Only this pass accumulates before, avoiding double counts.
+        history_end = datetime.combine(day + timedelta(days=1), datetime.min.time())
+        for ch, direction, _, ld, amount, _, _, _ in _cash_flow_entries(
+                history_start, history_end, settings, balance_only=True):
+            if opening_date <= ld < day:
+                before[ch] += amount if direction == 'in' else -amount
     adj_today = {'cash': 0.0, 'whish': 0.0}  # this day's own over/short adjustment, signed
     day_entries = []
     for ch, direction, cat, ld, amount, t, desc, created in _cash_flow_entries(win_start, win_end, settings):
@@ -13745,8 +13780,6 @@ def _cash_flow_for_day(day, settings):
             day_entries.append((ch, direction, amount, cat, created))
             if cat == _ADJUSTMENT_CATEGORY:
                 adj_today[ch] += amount if direction == 'in' else -amount
-        elif has_opening and opening_date <= ld < day:
-            before[ch] += amount if direction == 'in' else -amount
 
     def summarize(ch, direction):
         items = []
