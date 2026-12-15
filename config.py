@@ -16,9 +16,12 @@ class Config:
         _db_url = _db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
     SQLALCHEMY_DATABASE_URI = _db_url
     if "postgres" in _db_url:
+        # Self-hosted Postgres (max_connections=100) with WEB_CONCURRENCY=4:
+        # 12 per worker = 48 per container, so the old and new containers
+        # that overlap during a Coolify deploy still fit (96) under the limit.
         SQLALCHEMY_ENGINE_OPTIONS = {
-            "pool_size": 4,          # Small pool to stay under Supabase's 15-client limit across multiple workers
-            "max_overflow": 2,       # Hard cap preventing connection explosion
+            "pool_size": 8,
+            "max_overflow": 4,
             "pool_timeout": 30,
             "pool_pre_ping": True,
         }

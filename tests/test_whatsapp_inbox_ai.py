@@ -1,4 +1,14 @@
+from time import perf_counter
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import gevent
+import pytest
+from gevent.event import Event
+from gevent.pool import Pool
+from sqlalchemy import URL, create_engine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import QueuePool
 
 import app as appmod
 import cs_agent_tools
@@ -17,6 +27,126 @@ def _settings():
     s = MagicMock()
     s.access_token = "tok"; s.phone_number_id = "PN"; s.api_version = "v19.0"
     return s
+
+
+def test_failed_gemini_flush_still_sends_rule_reply(app, client, monkeypatch):
+    headers, tenant_id = _tenant(app, client, "Biz Retry", "retry_admin")
+    seed_customer(client, headers, "70777888")
+    session = appmod.db.session
+    session.add(appmod.CSAgentSettings(tenant_id=tenant_id, gemini_api_key="fake"))
+    session.commit()
+    customer = appmod.Customer.query.filter_by(tenant_id=tenant_id).one()
+    failures = []
+
+    def failed_gemini(*args, **kwargs):
+        # Duplicate tenant settings leave the session requiring rollback.
+        session.add(appmod.CSAgentSettings(tenant_id=tenant_id))
+        with pytest.raises(IntegrityError):
+            session.flush()
+        failures.append(not session().is_active)
+        return None
+
+    fallback = {"intent": "balance", "reply_text": "Your balance is zero."}
+    send = MagicMock(return_value=FakeResponse(body={"messages": [{"id": "wamid.retry"}]}))
+    monkeypatch.setattr(cs_agent_tools, "query_gemini_agent", failed_gemini)
+    monkeypatch.setattr(cs_agent_tools, "process_customer_message_ai", MagicMock(return_value=fallback))
+    monkeypatch.setattr(cs_agent_tools.requests, "post", send)
+
+    result = cs_agent_tools.handle_whatsapp_cs_ai_reply(
+        appmod, tenant_id, "96170777888", customer, "balance", settings=_settings())
+
+    assert failures == [True]
+    assert result["ai_source"] == "rules"
+    assert result["reply_text"] == fallback["reply_text"]
+    send.assert_called_once()
+    assert send.call_args.kwargs["json"]["text"]["body"] == fallback["reply_text"]
+
+
+def test_customer_request_stays_responsive_during_ten_slow_ai_replies(
+        app, client, monkeypatch, tmp_path):
+    headers, tenant_id = _tenant(app, client, "Biz Burst", "burst_admin")
+    seed_customer(client, headers, "70777888")
+    db = appmod.db
+    db.session.add(appmod.CSAgentSettings(tenant_id=tenant_id, gemini_api_key="fake"))
+    db.session.commit()
+    db.session.remove()
+
+    # Use the old six-connection limit to catch replies that hold a checkout.
+    engine = create_engine(URL.create("sqlite", database=str(tmp_path / "burst.db")),
+                           poolclass=QueuePool, pool_size=6, max_overflow=0, pool_timeout=0.1)
+    ready = Event()
+    transactions = []
+    sends = []
+
+    def slow_gemini(*args, **kwargs):
+        transactions.append(db.session().in_transaction())
+        if len(transactions) == 10:
+            ready.set()
+        gevent.sleep(3)
+        return {"intent": "gemini_agent", "reply_text": "Your service is active."}
+
+    def send_text(url, *, json, headers, timeout):
+        sends.append(db.session().in_transaction())
+        return FakeResponse(body={"messages": [{"id": f"wamid.{json['to']}"}]})
+
+    def reply(index):
+        with app.app_context():
+            customer = appmod.Customer.query.filter_by(tenant_id=tenant_id).one()
+            return cs_agent_tools.handle_whatsapp_cs_ai_reply(
+                appmod, tenant_id, f"961707778{index:02}", customer, "hello",
+                settings=SimpleNamespace(access_token="tok", phone_number_id="PN"))
+
+    monkeypatch.setattr(cs_agent_tools, "query_gemini_agent", slow_gemini)
+    monkeypatch.setattr(cs_agent_tools.requests, "post", send_text)
+    try:
+        with db.engine.connect() as source, engine.connect() as target:
+            source.connection.driver_connection.backup(target.connection.driver_connection)
+        with monkeypatch.context() as patch:
+            patch.setitem(db.engines, None, engine)
+            jobs = [gevent.spawn(reply, index) for index in range(10)]
+            try:
+                assert ready.wait(timeout=2)
+                assert transactions == [False] * 10
+                assert engine.pool.checkedout() == 0
+                started = perf_counter()
+                response = client.get("/api/customers", headers=headers)
+                assert perf_counter() - started < 1
+                assert response.status_code == 200
+                assert all(not job.ready() for job in jobs)
+                gevent.joinall(jobs, timeout=5, raise_error=True)
+                assert all(job.ready() and job.value["ai_source"] == "gemini" for job in jobs)
+                assert sends == [False] * 10
+            finally:
+                gevent.killall(jobs)
+                db.session.remove()
+    finally:
+        engine.dispose()
+
+
+def test_run_background_queues_work_for_a_full_pool(app, monkeypatch):
+    monkeypatch.setattr(wi, "SYNC_BACKGROUND_TASKS", False)
+    pool = Pool(1)
+    release = Event()
+    finished = Event()
+    calls = []
+    occupying = pool.spawn(release.wait)
+
+    def second():
+        calls.append("second")
+        finished.set()
+
+    try:
+        wi.run_background(app, lambda: calls.append("first"), pool)
+        wi.run_background(app, second, pool)
+        gevent.sleep(0)
+        assert calls == []
+        release.set()
+        assert finished.wait(timeout=2)
+        assert calls == ["first", "second"]
+    finally:
+        release.set()
+        occupying.join(timeout=2)
+        pool.join(timeout=2)
 
 
 def test_ai_reply_is_recorded_as_ai_message(app, client, monkeypatch):

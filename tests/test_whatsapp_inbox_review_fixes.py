@@ -233,8 +233,10 @@ def test_audit_log_failure_still_records_ai_inbox_message(app, client, monkeypat
 
 # --- 9. a full media pool must not block the webhook -------------------------
 
-def test_run_background_falls_back_to_spawn_when_pool_full(app, monkeypatch):
+def test_run_background_queues_without_blocking_when_pool_full(app, monkeypatch):
     import gevent
+    from flask import current_app, g
+
     monkeypatch.setattr(wi, "SYNC_BACKGROUND_TASKS", False)
     spawned = []
     monkeypatch.setattr(gevent, "spawn", lambda fn: spawned.append(fn))
@@ -251,7 +253,22 @@ def test_run_background_falls_back_to_spawn_when_pool_full(app, monkeypatch):
 
     pool = FullPool()
     ran = []
-    wi.run_background(app, lambda: ran.append(1), pool=pool)
-    assert pool.spawned == [] and len(spawned) == 1
-    spawned[0]()  # the wrapped function still pushes its own app context
+    def task():
+        assert current_app._get_current_object() is app
+        assert g._get_current_object() is not caller_g
+        ran.append(1)
+
+    with app.app_context():
+        caller_g = g._get_current_object()
+        wi.run_background(app, task, pool=pool)
+        assert pool.spawned == []
+        assert ran == []
+        assert len(spawned) == 1
+
+        spawned[0]()  # The dispatcher submits work to the bounded pool.
+        assert len(pool.spawned) == 1
+        assert pool not in wi._background_backlogs
+        assert ran == []
+
+        pool.spawned[0]()
     assert ran == [1]

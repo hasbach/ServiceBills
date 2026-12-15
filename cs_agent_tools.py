@@ -1823,6 +1823,8 @@ def query_gemini_agent(appmod, tenant_id, api_key, incoming_text, sender_phone, 
             system_instruction=system_instruction,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
+        # Prompt construction reads customer, business and knowledge data.
+        appmod.db.session.commit()
     except Exception as ex:
         logging.warning(f"Error building Gemini system instruction: {ex}")
         try:
@@ -1860,6 +1862,8 @@ def query_gemini_agent(appmod, tenant_id, api_key, incoming_text, sender_phone, 
                 # is not supported"). Function-response parts go back as role
                 # 'user', same as the API's own documented convention.
                 contents.append(types.Content(role='user', parts=response_parts))
+                # Finish any transaction opened by tool dispatch before waiting again.
+                appmod.db.session.commit()
                 response = client.models.generate_content(model=candidate_model, contents=list(contents), config=config)
 
             final_text = (response.text or '').strip()
@@ -1883,6 +1887,10 @@ def query_gemini_agent(appmod, tenant_id, api_key, incoming_text, sender_phone, 
             return None
         except Exception as ex:
             logging.warning(f"Error communicating with Gemini: {ex}")
+            try:
+                appmod.db.session.rollback()
+            except Exception:
+                logging.exception("Failed to roll back Gemini tool transaction")
             return None
 
     return None
@@ -2363,17 +2371,20 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
     media = bool(re.match(r'\[(?:IMAGE|DOCUMENT|VIDEO|LOCATION) message received', incoming_text, re.I))
     ai_result = None
     gemini_key = getattr(cs_settings, 'gemini_api_key', None) if cs_settings else None
+    gemini_model = getattr(cs_settings, 'gemini_model', None)
     for _ in range(2):
         if not gemini_key or untranscribed or media:
             break
         try:
+            appmod.db.session.commit()
             ai_result = query_gemini_agent(
                 appmod, tenant_id, gemini_key, incoming_text, sender_phone,
                 customer=customer, recent_history=recent_history,
-                model=getattr(cs_settings, 'gemini_model', None), is_admin=is_admin,
+                model=gemini_model, is_admin=is_admin,
                 is_first_turn=is_new_session
             )
         except Exception as ex_gemini:
+            appmod.db.session.rollback()
             logging.warning(f"Gemini agent call failed, will fallback: {ex_gemini}")
 
         if ai_result and ai_result.get("reply_text"):
@@ -2425,9 +2436,11 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
         return None
 
     api_version = getattr(settings, 'api_version', None) or 'v19.0'
-    url_reply = f'https://graph.facebook.com/{api_version}/{settings.phone_number_id}/messages'
+    phone_number_id = settings.phone_number_id
+    access_token = settings.access_token
+    url_reply = f'https://graph.facebook.com/{api_version}/{phone_number_id}/messages'
     headers_reply = {
-        'Authorization': f'Bearer {settings.access_token}',
+        'Authorization': f'Bearer {access_token}',
         'Content-Type': 'application/json',
     }
 
@@ -2436,6 +2449,7 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
     if conv and conv.ai_paused:
         logging.info('AI reply suppressed: admin replied during processing')
         return None
+    appmod.db.session.commit()
 
     voice_result = None
     tts_audio = None
@@ -2449,9 +2463,10 @@ def handle_whatsapp_cs_ai_reply(appmod, tenant_id, sender_phone, customer, incom
                     tenant_id=tenant_id, wa_phone=sender_phone).populate_existing().first()
                 if current_conv and current_conv.ai_paused:
                     return None
+                appmod.db.session.commit()
                 sent_voice = voice_result = send_whatsapp_voice(
-                    settings.access_token,
-                    settings.phone_number_id,
+                    access_token,
+                    phone_number_id,
                     sender_phone,
                     tts_audio,
                     api_version=api_version

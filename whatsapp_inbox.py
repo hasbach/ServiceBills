@@ -10,6 +10,7 @@ import io
 import logging
 import mimetypes
 import re
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -48,6 +49,7 @@ STATUS_RANK = {'queued': 0, 'sent': 1, 'delivered': 2, 'read': 3}
 SYNC_BACKGROUND_TASKS = False
 
 _media_pool = None
+_background_backlogs = {}
 
 
 def _now():
@@ -70,7 +72,7 @@ def media_pool():
 
 def run_background(flask_app, fn, pool=None):
     """Run fn() off the request: inline when SYNC_BACKGROUND_TASKS, else in a
-    greenlet (through `pool` when given) inside a fresh app context. Never raises."""
+    greenlet inside a fresh app context. Queue work when the pool is full."""
     if SYNC_BACKGROUND_TASKS:
         try:
             fn()
@@ -89,7 +91,25 @@ def run_background(flask_app, fn, pool=None):
         import gevent
     except ImportError:
         gevent = None
-    if pool is not None and not (gevent is not None and pool.full()):
+    if pool is not None and gevent is not None:
+        backlog = _background_backlogs.get(pool)
+        if backlog is not None:
+            backlog.append(_wrapped)
+        elif pool.full():
+            backlog = _background_backlogs[pool] = deque([_wrapped])
+
+            def drain():
+                try:
+                    while backlog:
+                        pool.spawn(backlog.popleft())
+                finally:
+                    del _background_backlogs[pool]
+
+            # One dispatcher per busy pool waits for slots outside the request.
+            gevent.spawn(drain)
+        else:
+            pool.spawn(_wrapped)
+    elif pool is not None:
         pool.spawn(_wrapped)
     elif gevent is not None:
         gevent.spawn(_wrapped)
