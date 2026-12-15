@@ -114,6 +114,13 @@ def test_customer_campaign_sends_each_customer(client, bg, monkeypatch):
         return {'success': True, 'status': 'Sent (Accepted by Meta)', 'message_id': 'wamid.A'}
     monkeypatch.setattr(appmod, "send_whatsapp_message", fake)
 
+    # Drain the two creation notifications before measuring campaign sends.
+    with appmod.app.app_context():
+        run_all()
+    assert [(cid, event) for cid, event, _ in calls] == [
+        (a, "subscription_created"), (b, "subscription_created")]
+    calls.clear()
+
     r = client.post("/api/messages/bulk_send", headers=hdr,
                     json={"audience": "all", "event_type": "outage",
                           "variables": {"message": "down"}, "sector": ""})

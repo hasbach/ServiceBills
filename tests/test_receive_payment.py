@@ -2,6 +2,8 @@
 docs/superpowers/specs/2026-10-05-receive-payment-and-statement-design.md."""
 from datetime import datetime
 
+import pytest
+
 from tests.conftest import make_tenant, auth_headers
 from tests.test_daily_cash_report import _make_plan, _today_range
 from app import app as flask_app, db, Payment, Customer, User, apply_customer_balance_to_unpaid_payments
@@ -104,6 +106,50 @@ def test_settlement_is_idempotent_and_skips_collected_bills(app, client):
 
 
 # --- receive payment ------------------------------------------------------------
+
+@pytest.mark.parametrize(("action", "expected_balance", "message_balance"), [
+    ("collect", -50.0, -35.0),
+    ("pay", -40.0, -40.0),
+])
+def test_receive_payment_defers_whatsapp_with_committed_balance(
+    app, client, monkeypatch, action, expected_balance, message_balance
+):
+    import app as appmod
+
+    hdr = make_tenant(client, "B", "receive_wa")
+    cid = _customer(client, hdr)
+    _bill(client, hdr, cid, 25, "2026-08-01")
+    _bill(client, hdr, cid, 25, "2026-09-01")
+    if action == "collect":
+        response = client.post(f"/api/customers/{cid}/receive-payment", headers=hdr,
+                               json={"amount": 5, "action": "collect"})
+        assert response.status_code == 200
+
+    sent, background = [], []
+    monkeypatch.setattr(appmod, "send_whatsapp_message",
+                        lambda customer, event_type, context=None: sent.append((customer.id, event_type, context)))
+    monkeypatch.setattr(appmod.whatsapp_inbox, "run_background",
+                        lambda flask_app, fn, pool=None: background.append(fn))
+    mikrotik = {"restored": True}
+    monkeypatch.setattr(appmod, "_maybe_restore_mikrotik_access", lambda customer: mikrotik)
+
+    response = client.post(f"/api/customers/{cid}/receive-payment", headers=hdr,
+                           json={"amount": 10, "action": action})
+    assert response.status_code == 200
+    assert response.get_json()["customer_new_balance"] == expected_balance
+    if action == "pay":
+        assert response.get_json()["mikrotik"] == mikrotik
+    assert not sent
+    assert len(background) == 1
+
+    with app.app_context():
+        customer = db.session.get(Customer, cid)
+        assert customer.balance == expected_balance
+        customer.balance = -90  # a later change must not change the queued message
+        db.session.commit()
+        background[0]()
+    assert sent == [(cid, "payment_paid", {"amount": 10.0, "balance": message_balance})]
+
 
 def test_receive_30_against_two_25_bills(app, client):
     a = make_tenant(client, "B", "r1")
@@ -329,6 +375,7 @@ def test_receive_payment_sends_payment_whatsapp(app, client, monkeypatch):
     template, like Collect does -- it used to send nothing in API mode."""
     import app as appmod
     sent = []
+    monkeypatch.setattr(appmod.whatsapp_inbox, "SYNC_BACKGROUND_TASKS", True)
     monkeypatch.setattr(appmod, "send_whatsapp_message",
                         lambda c, event_type=None, context=None, **k: sent.append((c.id, event_type, context)) or {})
     a = make_tenant(client, "B", "wa1")
@@ -342,6 +389,7 @@ def test_receive_payment_sends_payment_whatsapp(app, client, monkeypatch):
 def _capture_wa(monkeypatch):
     import app as appmod
     sent = []
+    monkeypatch.setattr(appmod.whatsapp_inbox, "SYNC_BACKGROUND_TASKS", True)
     monkeypatch.setattr(appmod, "send_whatsapp_message",
                         lambda c, event_type=None, context=None, **k: sent.append((c.id, event_type, context)) or {})
     return lambda: [s for s in sent if s[1] == "payment_paid"]

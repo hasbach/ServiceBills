@@ -287,6 +287,7 @@ def test_cashier_collect_sends_api_template(client, monkeypatch):
     customer_id = _setup_customer(client, admin_hdr)
     payment_id = _first_unpaid_payment_id(client, admin_hdr, customer_id)
     sent = []
+    monkeypatch.setattr(appmod.whatsapp_inbox, "SYNC_BACKGROUND_TASKS", True)
     monkeypatch.setattr(appmod, "send_whatsapp_message",
                         lambda customer, event_type, context=None: sent.append((customer.id, event_type, context)))
 

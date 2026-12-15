@@ -3705,7 +3705,33 @@ def _ledger_safety_net(session):
         session.info.pop('ledger_party_delta', None)
 
 
-def _maybe_create_customer_payment_link(payment, customer):
+def _customer_whatsapp_sender(customer, event_type, context):
+    customer_id, tenant_id = customer.id, customer.tenant_id
+
+    def send():
+        try:
+            recipient = Customer.query.filter_by(id=customer_id, tenant_id=tenant_id).first()
+            if recipient:
+                send_whatsapp_message(recipient, event_type=event_type, context=context)
+        except Exception:
+            logging.exception("WhatsApp %s send failed for customer %s in tenant %s",
+                              event_type, customer_id, tenant_id)
+
+    return send
+
+
+def _dispatch_customer_notifications(notifications):
+    if not notifications:
+        return
+
+    def send_all():
+        for send in notifications:
+            send()
+
+    whatsapp_inbox.run_background(app, send_all, pool=BULK_NOTIFY_GREENLET_POOL)
+
+
+def _maybe_create_customer_payment_link(payment, customer, notify_later=None):
     """If the given (already-`db.session.add`ed, not-yet-committed, paid=False)
     Payment's tenant has TenantWhishSettings.enabled (which already implies
     Pro-plan, since Task 3 gates enabling it) and the Payment's currency is
@@ -3726,7 +3752,8 @@ def _maybe_create_customer_payment_link(payment, customer):
     already a real, tenant-scoped object here (either an existing persisted
     row, or freshly built via new_for_tenant(), which sets tenant_id eagerly
     at construction) -- confirmed at every one of this task's 10 call sites,
-    not assumed."""
+    not assumed. When notify_later is provided, append a WhatsApp sender
+    for the caller to dispatch after committing the link."""
     try:
         if not modules.is_enabled(db.session.get(Tenant, customer.tenant_id), 'whish_payments'):
             return None
@@ -3755,10 +3782,14 @@ def _maybe_create_customer_payment_link(payment, customer):
             expires_at=datetime.utcnow() + timedelta(days=7),
         )
         db.session.add(link)
-        try:
-            send_whatsapp_message(customer, 'payment_link', context={'view_token': link.view_token})
-        except Exception as wa_error:
-            logging.warning(f"payment_link WhatsApp auto-send failed for CustomerPaymentLink (tenant {customer.tenant_id}): {wa_error}")
+        context = {'view_token': link.view_token}
+        if notify_later is None:
+            try:
+                send_whatsapp_message(customer, 'payment_link', context=context)
+            except Exception:
+                logging.exception("Payment link WhatsApp send failed for tenant %s", customer.tenant_id)
+        else:
+            notify_later.append(_customer_whatsapp_sender(customer, 'payment_link', context))
         return link
     except Exception as e:
         # Never let link generation break the underlying Payment creation --
@@ -4058,7 +4089,7 @@ def _open_bills(customer, uncollected_only=False):
     return q.order_by(Payment.date.asc(), Payment.id.asc()).all()
 
 
-def _split_bill(bill, portion, customer):
+def _split_bill(bill, portion, customer, notify_later=None):
     """Shrink `bill` to `portion` and add an unpaid row for the rest (same
     currency, locked FX rate, date and reason). Returns the new row. The
     balance is NOT touched: the original bill already debited the full
@@ -4076,11 +4107,11 @@ def _split_bill(bill, portion, customer):
     )
     bill.amount = portion
     db.session.add(remainder)
-    _maybe_create_customer_payment_link(remainder, customer)
+    _maybe_create_customer_payment_link(remainder, customer, notify_later=notify_later)
     return remainder
 
 
-def apply_customer_balance_to_unpaid_payments(customer):
+def apply_customer_balance_to_unpaid_payments(customer, notify_later=None):
     """Settle the customer's unpaid bills out of credit they already have.
 
     Customer.balance is the NET position: every path that creates an unpaid
@@ -4110,7 +4141,7 @@ def apply_customer_balance_to_unpaid_payments(customer):
             continue
         amount = float(bill.amount)
         if credit + _MONEY_EPS < amount:
-            _split_bill(bill, round(credit, 4), customer)
+            _split_bill(bill, round(credit, 4), customer, notify_later=notify_later)
             amount = float(bill.amount)
         bill.paid = True
         bill.paid_at = now
@@ -5021,6 +5052,7 @@ def generate_missing_payments(tenant_id):
     """Generate missing billing entries for one tenant. Runs outside a request
     (scheduler), so every query/create is scoped by the explicit tenant_id."""
     try:
+        pending_notifications = []
         # Clean up ONLY exactly $0.0 unpaid payments (do NOT touch negative credit notes or adjustments)
         zero_payments = Payment.query.filter_by(tenant_id=tenant_id).filter(Payment.paid == False, Payment.amount == 0.0).all()
         if zero_payments:
@@ -5144,7 +5176,7 @@ def generate_missing_payments(tenant_id):
                             pre_payment=False
                         )
                         db.session.add(new_payment)
-                        _maybe_create_customer_payment_link(new_payment, customer)
+                        _maybe_create_customer_payment_link(new_payment, customer, notify_later=pending_notifications)
                         customer.balance -= amount_due
 
                 # Move to the next billing cycle
@@ -5154,10 +5186,14 @@ def generate_missing_payments(tenant_id):
                     next_billing_date += relativedelta(years=1)
                 customer.subscription_expiry_date = next_billing_date
 
-            apply_customer_balance_to_unpaid_payments(customer)
+            apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
 
         # Commit all changes to the database
         db.session.commit()
+        # CLI and scheduler threads may have no running gevent hub.
+        # Finish delivery in this job before the worker returns or exits.
+        for send in pending_notifications:
+            send()
     except Exception as e:
         db.session.rollback()
         print(f"Error generating missing payments: {str(e)}")
@@ -6789,6 +6825,7 @@ def _cpe_mac_conflict_message(mac, customer_id=None):
 @jwt_required()
 @subscription_desk_required()
 def add_customer():
+    pending_notifications = []
     try:
         # Plan-gating: enforce the tenant's customer limit (None = unlimited).
         _limit = plans.limits(current_tenant().plan)["max_customers"]
@@ -6918,7 +6955,7 @@ def add_customer():
                         pre_payment=False
                     )
                     db.session.add(new_payment)
-                    _maybe_create_customer_payment_link(new_payment, new_customer)
+                    _maybe_create_customer_payment_link(new_payment, new_customer, notify_later=pending_notifications)
                     total_due += amount_due
 
             # Move to the next billing cycle
@@ -6943,27 +6980,20 @@ def add_customer():
                 pre_payment=False,
             )
             db.session.add(addon_payment)
-            _maybe_create_customer_payment_link(addon_payment, new_customer)
+            _maybe_create_customer_payment_link(addon_payment, new_customer, notify_later=pending_notifications)
             new_customer.balance -= addon_amount
         # --- ADDED: Reconcile balance after creating customer and all initial charges ---
-        apply_customer_balance_to_unpaid_payments(new_customer)
+        apply_customer_balance_to_unpaid_payments(new_customer, notify_later=pending_notifications)
 
         db.session.commit()
         recalculate_estimated_profit(new_customer.tenant_id)
 
-        # Send WhatsApp Notification for Subscription Creation
-        try:
-            send_whatsapp_message(
-                new_customer,
-                event_type='subscription_created',
-                context={
-                    'plan_name': subscription_plan.name,
-                    'expiry_date': new_customer.subscription_expiry_date.strftime('%Y-%m-%d'),
-                    'balance': new_customer.balance
-                }
-            )
-        except Exception as wa_error:
-            print(f"Failed to send WA message on customer creation: {wa_error}")
+        pending_notifications.append(_customer_whatsapp_sender(new_customer, 'subscription_created', {
+            'plan_name': subscription_plan.name,
+            'expiry_date': new_customer.subscription_expiry_date.strftime('%Y-%m-%d'),
+            'balance': new_customer.balance,
+        }))
+        _dispatch_customer_notifications(pending_notifications)
 
         return jsonify({
             'message': 'Customer added successfully!',
@@ -7318,6 +7348,7 @@ def bulk_delete_customers():
 @jwt_required()
 @subscription_desk_required()
 def generate_future_payments():
+    pending_notifications = []
     try:
         data = request.json
         customer_id = data.get('customer_id')
@@ -7453,7 +7484,7 @@ def generate_future_payments():
                         pre_payment=False
                     )
                     db.session.add(new_payment)
-                    _maybe_create_customer_payment_link(new_payment, customer)
+                    _maybe_create_customer_payment_link(new_payment, customer, notify_later=pending_notifications)
                     customer.balance -= amount_due
                     payments_created_count += 1
 
@@ -7464,9 +7495,10 @@ def generate_future_payments():
                     )
 
             # Reconcile only AFTER possible creation
-            apply_customer_balance_to_unpaid_payments(customer)
+            apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
 
         db.session.commit()
+        _dispatch_customer_notifications(pending_notifications)
         return jsonify({'message': f'{payments_created_count} future payment(s) generated successfully.'}), 200
 
     except Exception as e:
@@ -7608,6 +7640,7 @@ def _parse_positive_amount(raw, field_name='amount'):
 @subscription_desk_required()
 @no_double_submit
 def add_payment():
+    pending_notifications = []
     data = request.json
 
     # Validate required fields
@@ -7672,7 +7705,7 @@ def add_payment():
         )
         db.session.add(new_payment)
         if not is_paid:
-            _maybe_create_customer_payment_link(new_payment, customer)
+            _maybe_create_customer_payment_link(new_payment, customer, notify_later=pending_notifications)
 
         # Update customer balance based on payment status
         if is_paid: # If payment is received, increase balance (less owed, or more credit)
@@ -7680,9 +7713,10 @@ def add_payment():
         else: # If payment is pending/owed, decrease balance (more owed)
             customer.balance -= payment_amount
 
-        apply_customer_balance_to_unpaid_payments(customer)
+        apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
 
         db.session.commit()
+        _dispatch_customer_notifications(pending_notifications)
 
         return jsonify({
             'message': 'Payment added successfully!',
@@ -8256,6 +8290,7 @@ def mark_payment_as_paid(payment_id):
         # Only refund_payment settles a refund; a reverted one stays voided.
         return jsonify({'message': 'A refund cannot be marked paid -- issue a new refund instead.'}), 400
 
+    pending_notifications = []
     try:
         action = data.get('action', 'pay') # 'collect' or 'pay'
         roles = [r.strip().lower() for r in current_user.role.split(',')]
@@ -8314,16 +8349,10 @@ def mark_payment_as_paid(payment_id):
 
             effective_balance = float(customer.balance) + float(unconfirmed_collected_total)
             
-            # ── Send WhatsApp notification (API mode) ──────────────────────────────
-            send_whatsapp_message(
-                customer,
-                event_type='payment_paid',
-                context={
-                    'amount': payment.collected_amount,
-                    'balance': effective_balance
-                }
-            )
-            # ──────────────────────────────────────────────────────────────────────
+            _dispatch_customer_notifications([_customer_whatsapp_sender(customer, 'payment_paid', {
+                'amount': payment.collected_amount,
+                'balance': effective_balance,
+            })])
 
             return jsonify({
                 'message': 'Payment marked as collected!',
@@ -8400,7 +8429,7 @@ def mark_payment_as_paid(payment_id):
                             pre_payment=payment.pre_payment
                         )
                         db.session.add(remaining_payment)
-                        _maybe_create_customer_payment_link(remaining_payment, customer)
+                        _maybe_create_customer_payment_link(remaining_payment, customer, notify_later=pending_notifications)
 
         else: # Full payment
             if not payment.paid:
@@ -8411,12 +8440,11 @@ def mark_payment_as_paid(payment_id):
         mikrotik_result = _maybe_restore_mikrotik_access(customer)
 
         if amount_received_in_this_transaction > 0 and not already_notified:
-            try:
-                send_whatsapp_message(customer, event_type='payment_paid',
-                                      context={'amount': float(amount_received_in_this_transaction),
-                                               'balance': float(customer.balance)})
-            except Exception as wa_error:
-                logging.error(f"Failed to send WA message on mark paid: {wa_error}")
+            pending_notifications.append(_customer_whatsapp_sender(customer, 'payment_paid', {
+                'amount': float(amount_received_in_this_transaction),
+                'balance': float(customer.balance),
+            }))
+        _dispatch_customer_notifications(pending_notifications)
 
         return jsonify({
             'message': 'Payment updated successfully!',
@@ -8455,13 +8483,13 @@ def _apply_method(row, method, reference):
         row.whish_transaction_number = None
 
 
-def _confirm_bill(bill, customer, user, portion=None):
+def _confirm_bill(bill, customer, user, portion=None, notify_later=None):
     """Confirm money received for `bill` -- all of it, or `portion` of it
     (splitting off an unpaid remainder, exactly like a partial Confirm
     Receipt). Credits the balance by what was received. Returns that."""
     amount = float(bill.amount)
     if portion is not None and portion + _MONEY_EPS < amount:
-        _split_bill(bill, round(portion, 4), customer)
+        _split_bill(bill, round(portion, 4), customer, notify_later=notify_later)
         amount = float(bill.amount)
     customer.balance = float(customer.balance or 0) + amount
     bill.paid = True
@@ -8470,7 +8498,7 @@ def _confirm_bill(bill, customer, user, portion=None):
     return amount
 
 
-def _receive_customer_payment(customer, amount, user, method, reference, first_payment_id):
+def _receive_customer_payment(customer, amount, user, method, reference, first_payment_id, notify_later=None):
     """Admin/finance received `amount` from the customer: pay their bills
     oldest first (the clicked one first), split the last partly covered one,
     and keep anything left over as credit (a paid prepayment row). Returns
@@ -8492,7 +8520,8 @@ def _receive_customer_payment(customer, amount, user, method, reference, first_p
         for bill in bills:
             if remaining <= _MONEY_EPS:
                 break
-            received = _confirm_bill(bill, customer, user, portion=min(remaining, float(bill.amount)))
+            received = _confirm_bill(bill, customer, user, portion=min(remaining, float(bill.amount)),
+                                     notify_later=notify_later)
             _apply_method(bill, method, reference)
             remaining -= received
             paid_count += 1
@@ -8507,7 +8536,7 @@ def _receive_customer_payment(customer, amount, user, method, reference, first_p
             customer.balance = float(customer.balance or 0) + credit
     db.session.flush()
     # Settlement queries open bills from the database, so it runs after the flush.
-    apply_customer_balance_to_unpaid_payments(customer)
+    apply_customer_balance_to_unpaid_payments(customer, notify_later=notify_later)
     return paid_count, credit
 
 
@@ -8593,26 +8622,28 @@ def receive_customer_payment(customer_id):
             db.session.commit()
             unconfirmed = db.session.query(func.coalesce(func.sum(Payment.collected_amount), 0.0)).filter_by(
                 customer_id=customer.id, collected=True, paid=False).scalar()
-            send_whatsapp_message(customer, event_type='payment_paid',
-                                  context={'amount': amount, 'balance': float(customer.balance) + float(unconfirmed)})
+            _dispatch_customer_notifications([_customer_whatsapp_sender(customer, 'payment_paid', {
+                'amount': amount, 'balance': float(customer.balance) + float(unconfirmed),
+            })])
             return jsonify({'message': f'Collected ${amount:.2f} across {count} bill(s); awaiting confirmation.',
                             'bills': count, 'customer_new_balance': float(customer.balance)}), 200
 
+        pending_notifications = []
         method_label = ' (Whish transfer)' if method == 'whish_transfer' else ''
         _note_balance_reason(customer, f"Payment received ${amount:.2f}{method_label}")
         try:
-            count, credit = _receive_customer_payment(customer, amount, user, method, reference, first_payment_id)
+            count, credit = _receive_customer_payment(
+                customer, amount, user, method, reference, first_payment_id, notify_later=pending_notifications)
         except fx.FxRateMissingError:
             db.session.rollback()
             return jsonify({'message': 'No exchange rate on file for this customer\'s currency; '
                                        'enter one under Settings -> Exchange Rates first.'}), 400
         db.session.commit()
         mikrotik = _maybe_restore_mikrotik_access(customer)
-        try:
-            send_whatsapp_message(customer, event_type='payment_paid',
-                                  context={'amount': amount, 'balance': float(customer.balance)})
-        except Exception as wa_error:
-            logging.error(f"Failed to send WA message on receive payment: {wa_error}")
+        pending_notifications.append(_customer_whatsapp_sender(customer, 'payment_paid', {
+            'amount': amount, 'balance': float(customer.balance),
+        }))
+        _dispatch_customer_notifications(pending_notifications)
         msg = f'Received ${amount:.2f}: {count} bill(s) paid'
         if credit:
             msg += f', ${credit:.2f} kept as credit'
@@ -8639,14 +8670,17 @@ def confirm_collected_payments(customer_id):
     if not bills:
         return jsonify({'message': 'Nothing collected is waiting for confirmation.'}), 400
     try:
+        pending_notifications = []
         total = 0.0
         _note_balance_reason(customer, f"Collected payments confirmed (${sum(float(b.collected_amount or b.amount) for b in bills):.2f})")
         with db.session.no_autoflush:  # one statement row for the whole confirmation
             for bill in bills:
-                total += _confirm_bill(bill, customer, user, portion=float(bill.collected_amount or bill.amount))
+                total += _confirm_bill(bill, customer, user, portion=float(bill.collected_amount or bill.amount),
+                                       notify_later=pending_notifications)
         db.session.flush()
-        apply_customer_balance_to_unpaid_payments(customer)
+        apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
         db.session.commit()
+        _dispatch_customer_notifications(pending_notifications)
         mikrotik = _maybe_restore_mikrotik_access(customer)
         return jsonify({'message': f'Confirmed ${total:.2f} across {len(bills)} bill(s).', 'bills': len(bills),
                         'amount_received_in_this_transaction': total,
@@ -9185,6 +9219,7 @@ def activate_subscription(customer_id):
     if customer.is_subscription_active:
         return jsonify({'message': 'Subscription is already active!'}), 400
 
+    pending_notifications = []
     try:
         subscription_plan = tenant_query(SubscriptionPlan).filter_by(id=customer.subscription_plan_id).first()
         if not subscription_plan:
@@ -9236,26 +9271,18 @@ def activate_subscription(customer_id):
                         pre_payment=False
                     )
                     db.session.add(new_payment)
-                    _maybe_create_customer_payment_link(new_payment, customer)
+                    _maybe_create_customer_payment_link(new_payment, customer, notify_later=pending_notifications)
                     customer.balance -= amount_due
-                    apply_customer_balance_to_unpaid_payments(customer)
+                    apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
 
         db.session.commit()
         recalculate_estimated_profit(customer.tenant_id)
 
-        # ── Send WhatsApp notification (API mode) ──────────────────────────────
-        try:
-            if customer.subscription_expiry_date:
-                send_whatsapp_message(
-                    customer,
-                    event_type='subscription_renewed',
-                    context={'expiry_date': customer.subscription_expiry_date.strftime('%Y-%m-%d')}
-                )
-        except Exception as wa_error:
-            logging.error(f"Failed to send WA message on activate: {wa_error}")
-        # ──────────────────────────────────────────────────────────────────────
-
         expiry_str = customer.subscription_expiry_date.strftime('%Y-%m-%d') if customer.subscription_expiry_date else None
+        if expiry_str:
+            pending_notifications.append(_customer_whatsapp_sender(
+                customer, 'subscription_renewed', {'expiry_date': expiry_str}))
+        _dispatch_customer_notifications(pending_notifications)
         return jsonify({
             'message': 'Subscription activated successfully!',
             'subscription_expiry_date': expiry_str
@@ -12697,12 +12724,8 @@ def _renew_subscription_core(customer, notify_later=None):
     (mirrors the original function's commit points) since WhatsApp sends must
     happen after the billing commit.
 
-    notify_later: when a list is passed (bulk renew), the WhatsApp sends are
-    appended to it as zero-arg callables instead of run here -- each one is a
-    live HTTP call to Meta, and doing 200 of them inline took 1-2 minutes,
-    past gunicorn's 120s timeout. The callables close over plain values only
-    (never this session's ORM objects), so they're safe to run later in a
-    background greenlet with its own app context."""
+    When notify_later is provided, append one callback for the committed
+    renewal. Its senders capture only plain values for the background task."""
     def _notify(send):
         if notify_later is not None:
             notify_later.append(send)
@@ -12773,26 +12796,21 @@ def _renew_subscription_core(customer, notify_later=None):
                 date=current_expiry_date,
                 pre_payment=False
             )
+            pending_notifications = []
             db.session.add(new_payment)
-            _maybe_create_customer_payment_link(new_payment, customer)
+            _maybe_create_customer_payment_link(new_payment, customer, notify_later=pending_notifications)
 
             customer.balance -= renewal_amount
-            apply_customer_balance_to_unpaid_payments(customer)
+            apply_customer_balance_to_unpaid_payments(customer, notify_later=pending_notifications)
             db.session.commit()
 
-            c_id, c_tenant_id = customer.id, customer.tenant_id
-            expiry_str = new_expiry_date.strftime('%Y-%m-%d')
+            pending_notifications.append(_customer_whatsapp_sender(
+                customer, 'subscription_renewed', {'expiry_date': new_expiry_date.strftime('%Y-%m-%d')}))
 
             def _send_customer():
-                try:
-                    # Re-read by id: when deferred this runs in a different
-                    # session, where the caller's ORM object is detached.
-                    c = Customer.query.filter_by(id=c_id, tenant_id=c_tenant_id).first()
-                    if c:
-                        send_whatsapp_message(c, event_type='subscription_renewed',
-                                              context={'expiry_date': expiry_str})
-                except Exception as wa_error:
-                    logging.error(f"Failed to send WA message on renew: {wa_error}")
+                for send in pending_notifications:
+                    send()
+
             _notify(_send_customer)
     else:
         db.session.commit()
@@ -12817,7 +12835,9 @@ def renew_subscription(customer_id):
         if not customer:
             return jsonify({'message': 'Customer not found!'}), 404
 
-        result = _renew_subscription_core(customer)
+        pending_notifications = []
+        result = _renew_subscription_core(customer, notify_later=pending_notifications)
+        _dispatch_customer_notifications(pending_notifications)
         return jsonify(result), 200
     except _ActionError as e:
         db.session.rollback()
@@ -12858,14 +12878,7 @@ def bulk_renew_subscriptions():
             traceback.print_exc()
             failed.append({'id': customer.id, 'error': str(e)})
 
-    # Every renewal above is already committed; the WhatsApp messages go out
-    # after this response, one after another in a single background greenlet
-    # (each send already swallows and logs its own failure).
-    if pending_notifications:
-        def _send_all():
-            for send in pending_notifications:
-                send()
-        whatsapp_inbox.run_background(app, _send_all, pool=BULK_NOTIFY_GREENLET_POOL)
+    _dispatch_customer_notifications(pending_notifications)
 
     return jsonify({'succeeded': succeeded, 'failed': failed,
                     'notifications_queued': len(pending_notifications)}), 200

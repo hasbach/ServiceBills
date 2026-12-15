@@ -356,7 +356,9 @@ def test_add_payment_no_link_when_payment_created_already_paid(app, client):
         assert appmod.CustomerPaymentLink.query.filter_by(payment_id=payment_id).first() is None
 
 
-def test_generate_missing_payments_scheduler_job_creates_links(app, client):
+def test_generate_missing_payments_scheduler_job_creates_links(app, client, monkeypatch):
+    from sqlalchemy import event
+
     # Exercises call site #2 (the daily scheduler job) directly, mirroring how
     # tests/test_whish_billing.py calls check_pro_plan_expirations_for_tenant
     # directly rather than through the scheduler itself.
@@ -367,13 +369,31 @@ def test_generate_missing_payments_scheduler_job_creates_links(app, client):
     # date that instead so a monthly-cycle billing date falls due.
     hdr = make_tenant(client, "Biz Hook5", "hook5_admin")
     tenant_id, customer_id = _enable_whish_for_tenant(app, "Biz Hook5")
+    timeline, background = [], []
+    monkeypatch.setattr(appmod, "send_whatsapp_message",
+                        lambda customer, event_type, context=None: timeline.append((event_type, context)))
+    monkeypatch.setattr(appmod.whatsapp_inbox, "run_background",
+                        lambda flask_app, fn, pool=None: background.append(fn))
     with app.app_context():
         customer = appmod.db.session.get(appmod.Customer, customer_id)
         customer.subscription_start_date = appmod.datetime.utcnow() - timedelta(days=40)
         appmod.db.session.commit()
-        appmod.generate_missing_payments(tenant_id)
-        links = appmod.CustomerPaymentLink.query.filter_by(customer_id=customer_id).all()
+        session = appmod.db.session()
+
+        def after_commit(session):
+            timeline.append("committed")
+
+        event.listen(session, "after_commit", after_commit)
+        try:
+            appmod.generate_missing_payments(tenant_id)
+        finally:
+            event.remove(session, "after_commit", after_commit)
+        links = appmod.CustomerPaymentLink.query.filter_by(customer_id=customer_id).order_by(
+            appmod.CustomerPaymentLink.id).all()
         assert len(links) >= 1
+        assert background == []
+        assert timeline == ["committed"] + [
+            ("payment_link", {"view_token": link.view_token}) for link in links]
 
 
 def _make_link(app, tenant_name, status='pending', expires_delta=timedelta(days=7), currency='USD'):
@@ -610,6 +630,9 @@ def test_failure_callback_view_token_still_valid_for_retry(client, app):
 
 
 def test_payment_link_creation_triggers_whatsapp_send_in_api_mode(app, client, monkeypatch):
+    from sqlalchemy import event
+    from types import SimpleNamespace
+
     hdr = make_tenant(client, "Biz WaLink1", "walink1_admin")
     tenant_id, customer_id = _enable_whish_for_tenant(app, "Biz WaLink1")
     with app.app_context():
@@ -618,20 +641,36 @@ def test_payment_link_creation_triggers_whatsapp_send_in_api_mode(app, client, m
         appmod.db.session.add(wa)
         appmod.db.session.commit()
 
-    sent = {}
-    def fake_send(customer, event_type, context=None):
-        sent['event_type'] = event_type
-        sent['context'] = context
-        return {'success': True}
-    monkeypatch.setattr(appmod, "send_whatsapp_message", fake_send)
+    committed, sent = [], []
 
-    r = client.post("/api/payments", headers=hdr, json={
-        "customer_id": customer_id, "amount": 30.0, "reason": "Monthly",
-        "date": appmod.datetime.utcnow().strftime('%Y-%m-%d'), "pre_payment": False,
-    })
+    def after_commit(session):
+        committed.append(True)
+
+    def fake_post(url, json, **kwargs):
+        link = appmod.CustomerPaymentLink.query.filter_by(customer_id=customer_id).first()
+        sent.append((len(committed), link.payment_id if link else None, json["template"]["name"]))
+        return SimpleNamespace(ok=True, json=lambda: {"messages": [{"id": "accepted"}]})
+
+    monkeypatch.setattr(appmod.whatsapp_inbox, "SYNC_BACKGROUND_TASKS", True)
+    monkeypatch.setattr(appmod, "get_meta_template_definition", lambda *args, **kwargs: None)
+    monkeypatch.setattr(appmod.requests, "post", fake_post)
+    session = appmod.db.session()
+    event.listen(session, "after_commit", after_commit)
+    try:
+        r = client.post("/api/payments", headers=hdr, json={
+            "customer_id": customer_id, "amount": 30.0, "reason": "Monthly",
+            "date": appmod.datetime.utcnow().strftime('%Y-%m-%d'), "pre_payment": False,
+        })
+    finally:
+        event.remove(session, "after_commit", after_commit)
     assert r.status_code == 201
-    assert sent.get('event_type') == 'payment_link'
-    assert 'view_token' in sent.get('context', {})
+    payment_id = r.get_json()["payment"]["id"]
+    assert sent == [(len(committed), payment_id, "payment_link")]
+    assert committed
+    link = appmod.CustomerPaymentLink.query.filter_by(payment_id=payment_id).one()
+    assert (link.amount, link.currency, link.status) == (30.0, "USD", "pending")
+    assert link.view_token and link.callback_token
+    assert (link.payment.amount, link.payment.currency, link.payment.paid) == (30.0, "USD", False)
 
 
 def test_payment_link_creation_is_safe_when_whatsapp_not_configured(app, client):

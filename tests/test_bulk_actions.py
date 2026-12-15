@@ -174,42 +174,62 @@ def test_bulk_delete_customers(client):
 
 
 def test_bulk_renew_sends_whatsapp_after_the_response_not_during_it(client, monkeypatch):
-    """Each WhatsApp send is a live HTTP call to Meta; 200 of them inline took
-    1-2 minutes (past gunicorn's 120s timeout). Bulk renew now commits every
-    renewal, returns, and hands the sends to a background greenlet."""
+    """Whish links and renewals share a single background job for the batch."""
     import app as appmod
     hdr = make_tenant(client, "Biz WA", "wa_admin")
     plan_id = _make_plan(client, hdr)
-    ids = [_make_customer(client, hdr, plan_id, name=f"C{i}") for i in range(3)]
+    ids = [_make_customer(client, hdr, plan_id, name=f"C{i}") for i in range(50)]
+    with appmod.app.app_context():
+        tenant = appmod.Tenant.query.filter_by(name="Biz WA").one()
+        tenant.plan = 'pro'
+        appmod.db.session.add(appmod.TenantWhishSettings(
+            tenant_id=tenant.id, enabled=True, whish_channel="c", whish_secret="s"))
+        appmod.db.session.commit()
 
     sent, background = [], []
+    monkeypatch.setattr(appmod.whatsapp_inbox, "SYNC_BACKGROUND_TASKS", False)
     monkeypatch.setattr(appmod, "send_whatsapp_message",
                         lambda customer, event_type, context=None: sent.append((customer.id, event_type, context)))
     monkeypatch.setattr(appmod.whatsapp_inbox, "run_background",
-                        lambda flask_app, fn, pool=None: background.append(fn))
+                        lambda flask_app, fn, pool=None: background.append((fn, pool)))
 
     r = client.post("/api/customers/bulk_renew_subscription", headers=hdr, json={"customer_ids": ids})
     assert r.status_code == 200
     body = r.get_json()
-    assert len(body["succeeded"]) == 3 and body["notifications_queued"] == 3
+    assert len(body["succeeded"]) == 50 and body["notifications_queued"] == 50
     assert sent == []            # nothing sent while the request was open
     assert len(background) == 1  # one background job for the whole batch
 
-    background[0]()
-    assert sorted(cid for cid, _, _ in sent) == sorted(ids)
-    assert {ev for _, ev, _ in sent} == {"subscription_renewed"}
-    assert all(ctx["expiry_date"] for _, _, ctx in sent)
+    run, pool = background[0]
+    assert pool is appmod.BULK_NOTIFY_GREENLET_POOL
+    with appmod.app.app_context():
+        run()
+        links = appmod.CustomerPaymentLink.query.filter(
+            appmod.CustomerPaymentLink.customer_id.in_(ids)).all()
+        assert len(links) == 50
+        assert {ctx["view_token"] for _, ev, ctx in sent if ev == "payment_link"} == {
+            link.view_token for link in links
+        }
+    assert sorted(cid for cid, _, _ in sent) == sorted(ids * 2)
+    assert [ev for _, ev, _ in sent] == ["payment_link", "subscription_renewed"] * 50
+    assert all(ctx["expiry_date"] for _, ev, ctx in sent if ev == "subscription_renewed")
 
 
-def test_single_renew_still_sends_whatsapp_inline(client, monkeypatch):
+def test_single_renew_defers_whatsapp(client, monkeypatch):
     import app as appmod
     hdr = make_tenant(client, "Biz WA1", "wa1_admin")
     cid = _make_customer(client, hdr, _make_plan(client, hdr))
-    sent = []
+    sent, background = [], []
     monkeypatch.setattr(appmod, "send_whatsapp_message",
                         lambda customer, event_type, context=None: sent.append((customer.id, event_type)))
+    monkeypatch.setattr(appmod.whatsapp_inbox, "run_background",
+                        lambda flask_app, fn, pool=None: background.append(fn))
 
     assert client.post(f"/api/customers/{cid}/renew_subscription", headers=hdr).status_code == 200
+    assert sent == []
+    assert len(background) == 1
+    with appmod.app.app_context():
+        background[0]()
     assert sent == [(cid, "subscription_renewed")]
 
 

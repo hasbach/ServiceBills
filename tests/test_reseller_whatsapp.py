@@ -63,7 +63,7 @@ def test_reseller_balance_actions_send_template(app, client, meta_calls, action,
     assert meta_calls[0]['to'].endswith('70111222')
 
 
-def test_renewing_reseller_customer_sends_reseller_template(app, client, meta_calls):
+def test_renewing_reseller_customer_sends_reseller_template(app, client, meta_calls, monkeypatch):
     hdr, reseller_id = _setup(app, client, "res_wa_renew")
     r = client.post("/api/subscription_plans", headers=hdr,
                     json={"name": "P", "price": 40, "billing_cycle": "monthly"})
@@ -78,8 +78,15 @@ def test_renewing_reseller_customer_sends_reseller_template(app, client, meta_ca
         db.session.commit()
         customer_id = c.id
 
+    jobs = []
+    monkeypatch.setattr(appmod.whatsapp_inbox, "run_background",
+                        lambda flask_app, fn, pool=None: jobs.append(fn))
     r = client.post(f"/api/customers/{customer_id}/renew_subscription", headers=hdr)
     assert r.status_code == 200, r.get_data(as_text=True)
+    assert meta_calls == []
+    assert len(jobs) == 1
+    with app.app_context():
+        jobs[0]()
     sent = [c for c in meta_calls if c['template']['name'] == 'reseller_customer_renewed']
     assert len(sent) == 1
     assert sent[0]['template']['params'][0] == 'Cust1'
