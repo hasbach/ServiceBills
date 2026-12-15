@@ -1,6 +1,6 @@
 // src/context/AppContext.js
 import { shouldNotifyModuleDisabled } from '../utils/moduleDisabled.js';
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import axios from 'axios';
 
 // --- API Service Abstraction ---
@@ -448,6 +448,7 @@ export const apiService = Object.fromEntries(
 
 // --- Context for shared state ---
 export const AppContext = createContext();
+const SnackbarContext = createContext();
 
 export const AppContextProvider = ({ children }) => {
     const [token, setToken] = useState(localStorage.getItem('token'));
@@ -556,23 +557,23 @@ export const AppContextProvider = ({ children }) => {
         return () => clearInterval(id);
     }, [isOnprem, refreshSystemInfo]);
 
-    const hasModule = (key) => key === 'core' || key === 'office' || (Array.isArray(modules) && modules.includes(key));
+    const hasModule = useCallback((key) => key === 'core' || key === 'office' || (Array.isArray(modules) && modules.includes(key)), [modules]);
 
-    const login = async (credentials) => {
+    const login = useCallback(async (credentials) => {
         const response = await apiService.login(credentials);
         setToken(response.data.access_token);
         setUser(response.data.user);
         return response;
-    };
+    }, []);
 
-    const logout = () => {
+    const logout = useCallback(() => {
         setToken(null);
         setUser(null);
-    };
+    }, []);
 
-    const value = {
+    const snackbarValue = useMemo(() => ({ snackbar, setSnackbar }), [snackbar]);
+    const value = useMemo(() => ({
         apiService,
-        snackbar,
         setSnackbar,
         token,
         user,
@@ -587,11 +588,14 @@ export const AppContextProvider = ({ children }) => {
         refreshSystemInfo,
         login,
         logout
-    };
+    }), [token, user, isAuthenticated, modules, hasModule, refreshModules, systemInfo,
+        systemInfoLoaded, isOnprem, readOnly, refreshSystemInfo, login, logout]);
 
     return (
         <AppContext.Provider value={value}>
-            {children}
+            <SnackbarContext.Provider value={snackbarValue}>
+                {children}
+            </SnackbarContext.Provider>
         </AppContext.Provider>
     );
 };
@@ -600,6 +604,14 @@ export const useAppContext = () => {
     const context = useContext(AppContext);
     if (!context) {
         throw new Error('useAppContext must be used within an AppContextProvider');
+    }
+    return context;
+};
+
+export const useSnackbarContext = () => {
+    const context = useContext(SnackbarContext);
+    if (!context) {
+        throw new Error('useSnackbarContext must be used within an AppContextProvider');
     }
     return context;
 };
