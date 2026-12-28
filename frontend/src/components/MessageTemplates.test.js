@@ -17,14 +17,19 @@ const wording = (body, extra = {}) => ({
 const message = (extra = {}) => ({
     key: 'payment_paid', label: 'Payment received', when: 'When a payment is marked as paid', category: 'UTILITY',
     fixed_order: false, button_variables: [],
-    variables: [{ key: 'customer_name', label: 'Customer name', required: true }, { key: 'amount', label: 'Amount', required: true }],
-    sample_values: { customer_name: 'Ali', amount: '25.00' },
+    variables: [
+        { key: 'customer_name', label: 'Customer name', required: true, example: 'Ali', group: 'customer' },
+        { key: 'amount', label: 'Amount', required: true, example: '25.00', group: 'message' },
+        { key: 'plan', label: 'Plan', required: false, example: 'Fiber 50', group: 'customer' },
+        { key: 'business_phone', label: 'Business phone', required: false, example: '01 234 567', group: 'business', available: true },
+        { key: 'business_email', label: 'Business email', required: false, example: '', group: 'business', available: false },
+    ],
     default: { header: null, body: 'Dear {customer_name}, we got {amount}. Thanks!', footer: null, buttons: [] },
     current: wording('Hi {customer_name}, paid {amount} ok.'), pending: null, ...extra,
 });
 const manual = [{
     field: 'deeplink_msg_payment', label: 'Payment received', when: 'The WhatsApp button', default: 'Dear {customer_name}.',
-    text: 'Dear {customer_name}.', variables: [{ key: 'customer_name', label: 'Customer name', required: false }],
+    text: 'Dear {customer_name}.', variables: [{ key: 'customer_name', label: 'Customer name', required: false, example: 'Ali', group: 'customer' }],
 }];
 const payload = (messages, extra = {}) => ({ data: {
     mode: 'api', language: 'en', can_edit: true, blocked_reason: null, messages, manual, ...extra,
@@ -62,7 +67,7 @@ test('sends a new wording and keeps showing the current one', async () => {
     expect(send).toBeDisabled();
     const body = within(dialog).getByLabelText('Message');
     fireEvent.change(body, { target: { value: 'Hello {customer_name}.' } });
-    expect(within(dialog).getByText('Missing variable {amount}')).toBeInTheDocument();
+    expect(within(dialog).getByText('Missing variable {Amount}')).toBeInTheDocument();
     expect(send).toBeDisabled();
     fireEvent.change(body, { target: { value: 'Hello {customer_name}, {amount} received.' } });
     expect(dialog).toHaveTextContent('Hello Ali, 25.00 received.');
@@ -77,7 +82,50 @@ test('sends a new wording and keeps showing the current one', async () => {
     expect(onChanged).toHaveBeenCalled();
 });
 
-test('tapping a variable adds it, and Arabic text is sent as Arabic', async () => {
+test('Add variable lists what the app can fill in and puts the pick where the owner was typing', async () => {
+    mockApi.fetchWaMessages.mockResolvedValue(payload([message()]));
+    mockApi.submitWaMessage.mockResolvedValue({ data: { message: message() } });
+    render(<MessageTemplates />);
+    const dialog = await openEditor();
+    const body = within(dialog).getByLabelText('Message');
+    expect(body).toHaveValue('Hi {Customer name}, paid {Amount} ok.');
+    const at = 'Hi {Customer name},'.length;
+    body.setSelectionRange(at, at);
+    fireEvent.select(body);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add variable' }));
+    const menu = await screen.findByRole('menu', { name: 'Variables' });
+    expect(within(menu).getByText('About the customer')).toBeInTheDocument();
+    expect(within(menu).getByText('Your business')).toBeInTheDocument();
+    const item = (name) => within(menu).getByText(name).closest('li');
+    expect(item('Plan')).toHaveTextContent('For example: Fiber 50');
+    expect(item('Amount')).toHaveTextContent('In the text');
+    expect(item('Amount')).toHaveAttribute('aria-disabled', 'true');
+    expect(item('Business email')).toHaveTextContent('Fill it in under Business Details first');
+    expect(item('Business email')).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(item('Plan'));
+    expect(body).toHaveValue('Hi {Customer name}, {Plan} paid {Amount} ok.');
+    expect(dialog).toHaveTextContent('Hi Ali, Fiber 50 paid 25.00 ok.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Send to Meta' }));
+    await waitFor(() => expect(mockApi.submitWaMessage.mock.calls[0][1].body).toBe('Hi {customer_name}, {plan} paid {amount} ok.'));
+});
+
+test('deleting a variable removes all of it, and problems are said by name', async () => {
+    mockApi.fetchWaMessages.mockResolvedValue(payload([message()]));
+    render(<MessageTemplates />);
+    const dialog = await openEditor();
+    const body = within(dialog).getByLabelText('Message');
+    const at = 'Hi {Customer name}, paid {Amount}'.length;
+    body.setSelectionRange(at, at);
+    fireEvent.keyDown(body, { key: 'Backspace' });
+    expect(body).toHaveValue('Hi {Customer name}, paid  ok.');
+    expect(within(dialog).getByText('Still needed:')).toBeInTheDocument();
+    fireEvent.change(body, { target: { value: 'Hi {Customer name} {Amount}, {Plan ok.' } });
+    expect(within(dialog).getByText('Put some words between {Customer name} and {Amount}')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Part of a variable was deleted/)).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Send to Meta' })).toBeDisabled();
+});
+
+test('tapping a needed variable adds it, and Arabic text is sent as Arabic', async () => {
     mockApi.fetchWaMessages.mockResolvedValue(payload([message()]));
     mockApi.submitWaMessage.mockResolvedValue({ data: { message: message() } });
     render(<MessageTemplates />);
@@ -88,7 +136,7 @@ test('tapping a variable adds it, and Arabic text is sent as Arabic', async () =
     body.setSelectionRange(31, 31);
     fireEvent.select(body);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add Amount' }));
-    expect(body.value).toContain('{amount}');
+    expect(body.value).toContain('{Amount}');
     expect(within(dialog).getByText('Arabic')).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Send to Meta' }));
     await waitFor(() => expect(mockApi.submitWaMessage).toHaveBeenCalled());
@@ -114,7 +162,7 @@ test('a rejected wording shows why, opens for correction and can be dropped', as
     expect(await screen.findByText('Add words between them.')).toBeInTheDocument();
     expect(screen.getByText(/Customers still get the current text/)).toBeInTheDocument();
     const dialog = await openEditor();
-    expect(within(dialog).getByLabelText('Message')).toHaveValue('Bad {customer_name} {amount} text.');
+    expect(within(dialog).getByLabelText('Message')).toHaveValue('Bad {Customer name} {Amount} text.');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: 'Keep the current text' }));

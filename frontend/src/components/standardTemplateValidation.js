@@ -29,6 +29,10 @@ function oddTokens(text) {
     return out;
 }
 
+// Business details the owner hasn't filled in: there would be nothing to send.
+const emptyDetails = (counts, variables) => variables.filter(v => v.available === false && counts[v.key])
+    .map(v => `${placeholder(v.key)} is empty in your Business Details. Fill it in there first`);
+
 export function countPlaceholders(text) {
     const counts = {};
     placeholdersIn(text).forEach(k => { counts[k] = (counts[k] || 0) + 1; });
@@ -47,7 +51,8 @@ export function validateItem(item) {
         // Nothing goes to Meta; the existing template is linked as-is.
         return { errors, counts: {} };
     }
-    const required = (item.variables || []).map(v => v.key);
+    const variables = item.variables || [];
+    const required = variables.map(v => v.key);
     // The tenant's own template may already leave some variables out.
     const optional = (item.variables || []).filter(v => v.required === false).map(v => v.key);
     const body = item.body || '';
@@ -67,7 +72,9 @@ export function validateItem(item) {
     });
     Object.keys(counts).forEach(k => {
         if (!required.includes(k)) {
-            errors.push(required.length
+            // The Message Templates editor lists many variables; naming them all wouldn't help.
+            if (variables.some(v => v.group)) errors.push(`Unknown variable ${placeholder(k)}: pick one with "Add variable"`);
+            else errors.push(required.length
                 ? `Unknown variable ${placeholder(k)}: this template can only use ${required.map(placeholder).join(', ')}`
                 : `Unknown variable ${placeholder(k)}: this template has no variables`);
         } else if (counts[k] > 1) {
@@ -77,6 +84,9 @@ export function validateItem(item) {
     const odd = oddTokens(body);
     if (odd.includes('{{n}}')) errors.push('Use "Insert variable" instead of {{1}}-style numbers');
     odd.filter(t => t !== '{{n}}').forEach(t => errors.push(`Unknown variable ${t}`));
+
+    errors.push(...emptyDetails(counts, variables));
+    for (const m of body.matchAll(/(\{[a-z_]+\})\s*(\{[a-z_]+\})/g)) errors.push(`Put some words between ${m[1]} and ${m[2]}`);
 
     const trimmed = body.trim();
     if (/^\{[a-z_]+\}/.test(trimmed)) errors.push('Body must not start with a variable. Add some words before it');
@@ -110,10 +120,11 @@ export function validateManualText(text, variables) {
     if (!String(text || '').trim()) errors.push('The message cannot be empty');
     variables.filter(v => v.required && !counts[v.key]).forEach(v => errors.push(`Missing variable ${placeholder(v.key)}`));
     Object.keys(counts).forEach(k => {
-        if (!allowed.includes(k)) errors.push(`Unknown variable ${placeholder(k)}: this message can only use ${allowed.map(placeholder).join(', ')}`);
+        if (!allowed.includes(k)) errors.push(`Unknown variable ${placeholder(k)}: pick one with "Add variable"`);
         else if (counts[k] > 1) errors.push(`Variable ${placeholder(k)} can appear only once`);
     });
     oddTokens(text).forEach(t => errors.push(`Unknown variable ${t}`));
+    errors.push(...emptyDetails(counts, variables));
     if (String(text || '').length > LIMITS.body) errors.push(`The message is longer than ${LIMITS.body} characters`);
     return { errors, counts };
 }
@@ -147,4 +158,39 @@ export function insertAt(text, start, end, key) {
     const e = Math.max(s, Math.min(end ?? s, src.length));
     const token = placeholder(key);
     return { text: src.slice(0, s) + token + src.slice(e), caret: s + token.length };
+}
+
+// `{customer_name}` <-> `{Customer name}`: owners read and edit variables by
+// name, the server stores keys. Anything else in braces passes through.
+export function toLabels(text, variables) {
+    return String(text || '').replace(PLACEHOLDER, (whole, key) => {
+        const v = variables.find(x => x.key === key);
+        return v ? `{${v.label}}` : whole;
+    });
+}
+export function toKeys(text, variables) {
+    return String(text || '').replace(BRACE_TOKEN, (whole, name) => {
+        const v = variables.find(x => x.label.toLowerCase() === name.trim().toLowerCase());
+        return v ? placeholder(v.key) : whole;
+    });
+}
+
+// What is left of a variable after one of its braces was deleted.
+export const hasBrokenVariable = (text) => /[{}]/.test(String(text || '').replace(/\{[^{}\n]*\}/g, ''));
+
+// Put a variable (by name) at the caret, with a space where it would touch a word.
+export function insertVariable(shown, start, end, label) {
+    const src = String(shown || '');
+    const s = Math.max(0, Math.min(start ?? src.length, src.length));
+    const e = Math.max(s, Math.min(end ?? s, src.length));
+    const before = /[\p{L}\p{N}.,!?:;،؛؟}]$/u.test(src.slice(0, s)) ? ' ' : '';
+    const after = /^[\p{L}\p{N}{]/u.test(src.slice(e)) ? ' ' : '';
+    const token = `${before}{${label}}`;
+    return { text: src.slice(0, s) + token + after + src.slice(e), caret: s + token.length };
+}
+
+// Backspace right after a variable removes all of it, not just the brace.
+export function removeVariableBefore(shown, caret) {
+    const token = /\{[^{}\n]*\}$/.exec(String(shown || '').slice(0, caret));
+    return token ? { text: shown.slice(0, token.index) + shown.slice(caret), caret: token.index } : null;
 }

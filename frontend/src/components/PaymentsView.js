@@ -70,6 +70,7 @@ import { askDeleteReason } from '../utils/deleteReason.js';
 import { useAppContext } from '../context/AppContext.js';
 import CreditReviewDialog from './CreditReviewDialog';
 import { escapeHtml } from '../utils/escapeHtml.js';
+import { fillMessage, money } from '../utils/fillMessage';
 
 
 // Totals for the current filters, computed by the server over every matching
@@ -736,9 +737,10 @@ const PaymentsView = () => {
         const { payment, payUrl } = sendLinkDialog;
         const phone = (payment?.customer_phone || '').replace(/\D/g, '');
         if (!phone) return null;
-        const msg = (waSettings.deeplink_msg_payment_link || 'Hi {customer_name}, here is your payment link: {pay_url}')
-            .replace('{customer_name}', payment?.customer_name || '')
-            .replace('{pay_url}', payUrl);
+        const msg = fillMessage(waSettings.deeplink_msg_payment_link || 'Hi {customer_name}, here is your payment link: {pay_url}', {
+            ...payment?.message_fields, customer_name: payment?.customer_name || '', pay_url: payUrl,
+            bill_amount: money(payment?.amount, payment?.currency),
+        });
         return `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
     };
 
@@ -771,9 +773,9 @@ const PaymentsView = () => {
         const phone = (payment.customer_phone || '').replace(/\D/g, '');
         if (!phone) return null;
         const amount = payment.paid ? payment.amount : (payment.collected_amount || payment.amount);
-        const msg = (waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!')
-            .replace('{customer_name}', payment.customer_name || '')
-            .replace('{amount}', parseFloat(amount || 0).toFixed(2));
+        const msg = fillMessage(waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!', {
+            ...payment.message_fields, customer_name: payment.customer_name || '', amount: parseFloat(amount || 0).toFixed(2),
+        });
         return `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
     };
 
@@ -1145,9 +1147,10 @@ const PaymentsView = () => {
                         (action === 'collect' ? amountReceived : paidPayment.amount) ??
                         amountReceived ?? 0
                     ).toFixed(2);
-                    const msg = (waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!')
-                        .replace('{customer_name}', paidCustomerName)
-                        .replace('{amount}', amountPaid);
+                    const msg = fillMessage(waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!', {
+                        ...(paidPayment.message_fields || response.data?.payment?.message_fields),
+                        customer_name: paidCustomerName, amount: amountPaid,
+                    });
                     const waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
 
                     try {

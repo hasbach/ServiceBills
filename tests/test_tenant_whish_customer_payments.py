@@ -393,7 +393,7 @@ def test_generate_missing_payments_scheduler_job_creates_links(app, client, monk
         assert len(links) >= 1
         assert background == []
         assert timeline == ["committed"] + [
-            ("payment_link", {"view_token": link.view_token}) for link in links]
+            ("payment_link", {"view_token": link.view_token, "amount": link.amount, "currency": "USD"}) for link in links]
 
 
 def _make_link(app, tenant_name, status='pending', expires_delta=timedelta(days=7), currency='USD'):

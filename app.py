@@ -3808,7 +3808,7 @@ def _maybe_create_customer_payment_link(payment, customer, notify_later=None):
             expires_at=datetime.utcnow() + timedelta(days=7),
         )
         db.session.add(link)
-        context = {'view_token': link.view_token}
+        context = {'view_token': link.view_token, 'amount': float(link.amount), 'currency': effective_currency}
         if notify_later is None:
             try:
                 send_whatsapp_message(customer, 'payment_link', context=context)
@@ -6747,7 +6747,9 @@ def _customer_to_dict(c, upstream_names):
         'onu_mac_address': c.onu_mac_address,
         'cpe_mac_address': c.cpe_mac_address,
         'notes': c.notes,
-        'subscription_plan': c.subscription_plan.to_dict() if c.subscription_plan else None
+        'subscription_plan': c.subscription_plan.to_dict() if c.subscription_plan else None,
+        # Values for the "send by hand" WhatsApp texts (wa_messages.py).
+        'message_fields': wa_messages.customer_values(c),
     }
 
 
@@ -7979,7 +7981,8 @@ def _serialize_payment(p):
         'revert_reason': p.revert_reason,
         'customer_name': p.customer.name,
         'customer_address': p.customer.address,
-        'customer_phone': p.customer.phone
+        'customer_phone': p.customer.phone,
+        'message_fields': wa_messages.customer_values(p.customer),
     }
 
 
@@ -10085,14 +10088,17 @@ def get_whatsapp_deeplink_settings():
     # Core payment screens call this to build a wa.me link, so it is never
     # gated (403): with the whatsapp module off it reports "not configured".
     _wa_on = modules.is_enabled(current_tenant(), 'whatsapp')
+    # The business's own details are filled in here, the customer's in the browser.
+    text = lambda field, default: wa_messages.fill_business(
+        sys.modules[__name__], current_tenant_id(), full.get(field) or default)
     return jsonify({'settings': {
         'enabled': bool(full.get('enabled', False)) and _wa_on,
         'mode': full.get('mode') or 'deeplink',
-        'deeplink_msg_payment': full.get('deeplink_msg_payment') or 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!',
-        'deeplink_msg_renewal': full.get('deeplink_msg_renewal') or 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!',
-        'deeplink_msg_payment_link': full.get('deeplink_msg_payment_link') or 'Hi {customer_name}, here is your payment link: {pay_url}',
-        'deeplink_msg_payment_reminder': full.get('deeplink_msg_payment_reminder') or 'Dear {customer_name}, this is a friendly reminder that your subscription payment is due. Balance: ${balance}. Thank you!',
-        'deeplink_msg_current_balance': full.get('deeplink_msg_current_balance') or 'Dear {customer_name}, your current balance is ${balance}. Expiry date: {expiry_date}. Thank you!',
+        'deeplink_msg_payment': text('deeplink_msg_payment', 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!'),
+        'deeplink_msg_renewal': text('deeplink_msg_renewal', 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!'),
+        'deeplink_msg_payment_link': text('deeplink_msg_payment_link', 'Hi {customer_name}, here is your payment link: {pay_url}'),
+        'deeplink_msg_payment_reminder': text('deeplink_msg_payment_reminder', 'Dear {customer_name}, this is a friendly reminder that your subscription payment is due. Balance: ${balance}. Thank you!'),
+        'deeplink_msg_current_balance': text('deeplink_msg_current_balance', 'Dear {customer_name}, your current balance is ${balance}. Expiry date: {expiry_date}. Thank you!'),
     }}), 200
 
 _WA_CREDENTIAL_FIELDS = ('phone_number_id', 'business_account_id', 'app_id', 'app_secret',
@@ -11074,10 +11080,12 @@ def get_meta_template_definition(settings, template_name):
     _template_def_cache[cache_key] = (now, None)
     return None
 
-def build_meta_template_payload(settings, template_name, default_language='en', user_body_params=None, user_header_params=None):
+def build_meta_template_payload(settings, template_name, default_language='en', user_body_params=None, user_header_params=None,
+                                user_url_param=None):
     """
     Intelligently builds components and template dict matching Meta's exact template definition
     to prevent Error 132012 (Parameter format does not match format in the created template).
+    A URL button's variable is `user_url_param`, or else the first body param.
     """
     if user_body_params is None:
         user_body_params = []
@@ -11160,7 +11168,8 @@ def build_meta_template_payload(settings, template_name, default_language='en', 
         if buttons_comp and buttons_comp.get('buttons'):
             for idx, btn in enumerate(buttons_comp['buttons']):
                 if btn.get('type', '').upper() == 'URL' and '{{1}}' in btn.get('url', ''):
-                    url_param = str(user_body_params[0]).replace(' ', '-') if user_body_params else "offer"
+                    url_value = user_url_param if user_url_param is not None else next(iter(user_body_params), 'offer')
+                    url_param = str(url_value).replace(' ', '-')
                     components.append({
                         'type': 'button',
                         'sub_type': 'url',
@@ -11288,17 +11297,21 @@ def _wa_semantic_params(event_type, customer, context):
 
 
 def _wa_template_body_params(settings, template_name, event_type, customer, context):
+    """(body params, extra build_meta_template_payload arguments)."""
     legacy = _wa_legacy_params(event_type, customer, context)
-    # payment_link's URL button reads the first param, so it never reorders.
-    if event_type == 'payment_link':
-        return legacy
     semantic = _wa_semantic_params(event_type, customer, context)
     if semantic is None:
-        return legacy
-    row = WhatsAppTemplate.query.filter_by(tenant_id=settings.tenant_id, name=template_name)         .filter(WhatsAppTemplate.param_map.isnot(None)).first()
+        return legacy, {}
+    row = WhatsAppTemplate.query.filter_by(tenant_id=settings.tenant_id, name=template_name) \
+        .filter(WhatsAppTemplate.param_map.isnot(None)).first()
     if row is None or not isinstance(row.param_map, list):
-        return legacy
-    return [semantic.get(k, '') for k in row.param_map]
+        return legacy, {}
+    if event_type == 'payment_link' and not row.param_map:
+        return legacy, {}
+    params = wa_messages.fill_params(sys.modules[__name__], row, semantic, event_type, customer, context)
+    # payment_link's URL button normally reads the first body param; with
+    # variables in the body it needs the link's token separately.
+    return params, ({'user_url_param': semantic['pay_token']} if event_type == 'payment_link' else {})
 
 
 def send_whatsapp_message(customer, event_type, context=None):
@@ -11377,7 +11390,7 @@ def send_whatsapp_message(customer, event_type, context=None):
         # submitted from the standard catalog carries a param_map (semantic key
         # per {{n}}) because the tenant may have moved its variables around;
         # every other template keeps the legacy fixed order.
-        user_body_params = _wa_template_body_params(settings, template_name, event_type, customer, context)
+        user_body_params, extra_args = _wa_template_body_params(settings, template_name, event_type, customer, context)
 
         user_header_params = context.get('header_url') or context.get('image_url') or context.get('media_url')
 
@@ -11386,7 +11399,8 @@ def send_whatsapp_message(customer, event_type, context=None):
             template_name=template_name,
             default_language=wa_messages.language_for(sys.modules[__name__], settings, template_name) or 'en',
             user_body_params=user_body_params,
-            user_header_params=user_header_params
+            user_header_params=user_header_params,
+            **extra_args
         )
 
         payload = {

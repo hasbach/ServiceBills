@@ -11,6 +11,10 @@ wherever the tenant moved them.
 `variables` lists each template's body variables in the platform's legacy
 send order -- tests/test_whatsapp_standard_templates.py pins them against
 app._wa_semantic_params so the catalog can't drift from the send path.
+
+On top of those, a message may use any of `extra_variables(key)`: details the
+app holds about the person or the business (EXTRAS). They are never required
+and are filled at send time by wa_messages.fill_params.
 """
 import re
 
@@ -21,6 +25,7 @@ BUTTON_TEXT_MAX = 25
 
 _PLACEHOLDER = re.compile(r'\{([a-z_]+)\}')
 _META_VARIABLE = re.compile(r'\{\{\s*(\d+)\s*\}\}')
+_SIDE_BY_SIDE = re.compile(r'(\{[a-z_]+\})\s*(\{[a-z_]+\})')
 
 _LABELS = {
     'customer_name': 'Customer name',
@@ -34,7 +39,38 @@ _LABELS = {
     'location': 'Location',
     'eta': 'Estimated time',
     'pay_url': 'Payment link',
+    'bill_amount': 'Amount to pay',
+    'customer_phone': 'Customer phone',
+    'customer_address': 'Customer address',
+    'plan_price': 'Plan price',
+    'start_date': 'Start date',
+    'reseller_name': 'Reseller name',
+    'business_name': 'Business name',
+    'business_phone': 'Business phone',
+    'business_address': 'Business address',
+    'business_email': 'Business email',
+    'business_website': 'Business website',
 }
+
+# Variables a message can use beyond its own, with the sample Meta's reviewers
+# see. Contact and account details only: notes, logins and internal costs stay out.
+_CUSTOMER_EXTRAS = {
+    'customer_name': 'Ali', 'customer_phone': '96170123456', 'customer_address': 'Hamra, Beirut',
+    'plan': 'Fiber 50', 'plan_price': '$25.00', 'start_date': '2026-11-01', 'expiry_date': '2026-12-01',
+    'balance': '25.00',
+}
+_BUSINESS_EXTRAS = {
+    'business_name': 'My Business', 'business_phone': '01 234 567', 'business_address': 'Main Street, Beirut',
+    'business_email': 'info@example.com', 'business_website': 'www.example.com',
+}
+_BILL_EXTRAS = {'bill_amount': '$25.00'}
+_RESELLER_EXTRAS = {'reseller_name': 'Samir'}
+_SAMPLES = {'amount': '25.00', 'pay_url': 'https://example.com/pay?token=...',
+            **_CUSTOMER_EXTRAS, **_BUSINESS_EXTRAS, **_BILL_EXTRAS, **_RESELLER_EXTRAS}
+BUSINESS_VARIABLES = tuple(_BUSINESS_EXTRAS)
+# Where the "Add variable" list shows each one; the rest belong to the message.
+_GROUPS = {**{k: 'customer' for k in _CUSTOMER_EXTRAS}, **{k: 'business' for k in _BUSINESS_EXTRAS},
+           **{k: 'reseller' for k in _RESELLER_EXTRAS}}
 
 
 def _vars(*keys):
@@ -189,55 +225,100 @@ CATALOG = {
 }
 
 
+def extra_variables(key):
+    """Keys `key` may use besides its own variables. The two messages to the
+    owner's own team have fixed senders, so they get none."""
+    if key.startswith('forward_'):
+        return []
+    extras = list(_RESELLER_EXTRAS) if key.startswith('reseller_') else list(_CUSTOMER_EXTRAS)
+    if key == 'payment_link':
+        extras = list(_BILL_EXTRAS) + extras
+    own = [v['key'] for v in CATALOG[key]['variables']]
+    return [k for k in extras + list(_BUSINESS_EXTRAS) if k not in own]
+
+
+def sample(key, variable):
+    return CATALOG[key]['sample_values'].get(variable) or _SAMPLES[variable]
+
+
+def describe(variable, *, required, example, group=None):
+    """One line of the editor's "Add variable" list."""
+    return {'key': variable, 'label': _LABELS[variable], 'required': required, 'example': example,
+            'group': group or _GROUPS.get(variable, 'message')}
+
+
 # Texts for the "send by hand" (wa.me) buttons. Unlike Meta templates they are
 # plain text the browser fills in, so a variable may be left out, but each
-# button only fills the variables listed here.
+# button only fills the variables listed here: its own, `extras` (sent with
+# each customer/payment row as message_fields) and the business's details
+# (already filled in by GET /api/whatsapp-settings/deeplink).
+_MANUAL_EXTRAS = ['customer_phone', 'customer_address', 'plan', 'plan_price']
+
 MANUAL_MESSAGES = {
     'deeplink_msg_payment': {
         'label': 'Payment received', 'when': 'The WhatsApp button after you record a payment',
-        'variables': _vars('customer_name', 'amount'),
+        'variables': _vars('customer_name', 'amount'), 'extras': _MANUAL_EXTRAS + ['expiry_date'],
         'default': 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!',
     },
     'deeplink_msg_renewal': {
         'label': 'Subscription renewed', 'when': 'The WhatsApp button after you renew a subscription',
-        'variables': _vars('customer_name', 'expiry_date'),
+        'variables': _vars('customer_name', 'expiry_date'), 'extras': _MANUAL_EXTRAS,
         'default': 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!',
     },
     'deeplink_msg_payment_reminder': {
         'label': 'Payment reminder', 'when': 'The reminder button in Subscriptions',
-        'variables': _vars('customer_name', 'balance', 'expiry_date'),
+        'variables': _vars('customer_name', 'balance', 'expiry_date'), 'extras': _MANUAL_EXTRAS,
         'default': 'Dear {customer_name}, this is a friendly reminder that your subscription payment is due. '
                    'Balance: ${balance}. Thank you!',
     },
     'deeplink_msg_current_balance': {
         'label': 'Current balance', 'when': 'The balance button in Subscriptions',
-        'variables': _vars('customer_name', 'balance', 'expiry_date'),
+        'variables': _vars('customer_name', 'balance', 'expiry_date'), 'extras': _MANUAL_EXTRAS,
         'default': 'Dear {customer_name}, your current balance is ${balance}. '
                    'Expiry date: {expiry_date}. Thank you!',
     },
     'deeplink_msg_payment_link': {
         'label': 'Payment link', 'when': 'The WhatsApp button when you send a payment link',
         'variables': _vars('customer_name', 'pay_url'), 'required': ['pay_url'],
+        'extras': ['bill_amount'] + _MANUAL_EXTRAS + ['expiry_date'],
         'default': 'Hi {customer_name}, here is your payment link: {pay_url}',
     },
 }
 MANUAL_MAX = 1024
 
 
+def manual_variables(field):
+    """[(variable, required)] a "send by hand" text may use."""
+    entry = MANUAL_MESSAGES[field]
+    keys = [v['key'] for v in entry['variables']] + entry['extras'] + list(_BUSINESS_EXTRAS)
+    return [(k, k in entry.get('required', [])) for k in keys]
+
+
+def manual_sample(variable):
+    return _SAMPLES[variable]
+
+
 def placeholders(text):
     return _PLACEHOLDER.findall(text or '')
 
 
-def validate_item(key, header, body, footer, buttons, optional=()):
+def _missing_details(found, unavailable):
+    return ['{%s} is empty in your Business Details. Fill it in there first.' % k
+            for k in sorted(set(found)) if k in unavailable]
+
+
+def validate_item(key, header, body, footer, buttons, optional=(), unavailable=()):
     """Plain-language problems with an edited template; [] when it can be submitted.
     `optional`: variables the tenant's own template already leaves out, so an
-    edit of it doesn't have to add them."""
+    edit of it doesn't have to add them. `unavailable`: business details the
+    tenant hasn't filled in, so there is nothing to send for them."""
     entry = CATALOG.get(key)
     if entry is None:
         return ['Unknown standard template "{}".'.format(key)]
     errors = []
     body = body or ''
     required = [v['key'] for v in entry['variables']]
+    allowed = required + extra_variables(key)
     found = placeholders(body)
     if not body.strip():
         errors.append('Body cannot be empty.')
@@ -247,11 +328,13 @@ def validate_item(key, header, body, footer, buttons, optional=()):
         if k not in found and k not in optional:
             errors.append('Missing variable {%s}.' % k)
     for k in sorted(set(found)):
-        if k not in required:
-            errors.append('Unknown variable {%s} -- this template can only use: %s.'
-                          % (k, ', '.join('{%s}' % r for r in required) or 'no variables'))
+        if k not in allowed:
+            errors.append('Unknown variable {%s} -- this message can\'t fill it in.' % k)
         elif found.count(k) > 1:
             errors.append('{%s} is used more than once.' % k)
+    errors += _missing_details(found, unavailable)
+    for left, right in _SIDE_BY_SIDE.findall(body):
+        errors.append('Put some words between %s and %s.' % (left, right))
     stripped = body.strip()
     if _PLACEHOLDER.match(stripped):
         errors.append('The body cannot start with a variable -- add some words before it.')
@@ -280,7 +363,6 @@ def validate_item(key, header, body, footer, buttons, optional=()):
 def to_meta_components(key, header, body, footer, buttons, *, base_url):
     """Meta template components + param_map for a validated item."""
     entry = CATALOG[key]
-    samples = entry['sample_values']
     order = []
 
     def number(match):
@@ -292,7 +374,7 @@ def to_meta_components(key, header, body, footer, buttons, *, base_url):
         components.append({'type': 'HEADER', 'format': 'TEXT', 'text': header})
     body_comp = {'type': 'BODY', 'text': _PLACEHOLDER.sub(number, body)}
     if order:
-        body_comp['example'] = {'body_text': [[samples[k] for k in order]]}
+        body_comp['example'] = {'body_text': [[sample(key, k) for k in order]]}
     components.append(body_comp)
     if footer:
         components.append({'type': 'FOOTER', 'text': footer})
@@ -304,7 +386,7 @@ def to_meta_components(key, header, body, footer, buttons, *, base_url):
             if default['type'] == 'URL':
                 url = base_url.rstrip('/') + '/pay?token='
                 meta_buttons.append({'type': 'URL', 'text': text, 'url': url + '{{1}}',
-                                     'example': [url + samples['pay_token']]})
+                                     'example': [url + sample(key, 'pay_token')]})
         components.append({'type': 'BUTTONS', 'buttons': meta_buttons})
     return components, order
 
@@ -359,10 +441,10 @@ def from_components(key, components, param_map):
     return out
 
 
-def validate_manual(field, text):
+def validate_manual(field, text, unavailable=()):
     """Plain-language problems with a "send by hand" text; [] when it is fine."""
     entry = MANUAL_MESSAGES[field]
-    allowed = [v['key'] for v in entry['variables']]
+    allowed = [k for k, _ in manual_variables(field)]
     found = placeholders(text)
     errors = []
     if not (text or '').strip():
@@ -372,10 +454,10 @@ def validate_manual(field, text):
             errors.append('Missing variable {%s}.' % k)
     for k in sorted(set(found)):
         if k not in allowed:
-            errors.append('Unknown variable {%s} -- this message can only use: %s.'
-                          % (k, ', '.join('{%s}' % a for a in allowed)))
+            errors.append('Unknown variable {%s} -- this message can\'t fill it in.' % k)
         elif found.count(k) > 1:
             errors.append('{%s} is used more than once.' % k)
+    errors += _missing_details(found, unavailable)
     if len(text or '') > MANUAL_MAX:
         errors.append('The message is too long ({} characters, max {}).'.format(len(text), MANUAL_MAX))
     return errors

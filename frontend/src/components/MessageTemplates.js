@@ -1,16 +1,18 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
     Alert, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogActions, DialogContent, DialogTitle,
-    MenuItem, Paper, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography, alpha, useMediaQuery, useTheme,
+    ListItemText, ListSubheader, Menu, MenuItem, Paper, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography, alpha, useMediaQuery, useTheme,
 } from '@mui/material';
 import {
     Edit as EditIcon, Refresh as RefreshIcon, ExpandMore as ExpandMoreIcon, ExpandLess as ExpandLessIcon,
-    OpenInNew as OpenInNewIcon,
+    OpenInNew as OpenInNewIcon, Add as AddIcon, Check as CheckIcon,
 } from '@mui/icons-material';
 import { useAppContext } from '../context/AppContext.js';
+import { shownValue } from '../utils/fillMessage';
 import WhatsAppTemplatesManager from './WhatsAppTemplatesManager.js';
 import {
-    validateItem, validateManualText, insertAt, placeholder, splitVariables, looksArabic, LIMITS,
+    validateItem, validateManualText, insertVariable, removeVariableBefore, hasBrokenVariable, toLabels, toKeys,
+    placeholder, splitVariables, looksArabic, LIMITS,
 } from './standardTemplateValidation';
 
 // Settings → Message Templates: every WhatsApp message the app sends, in
@@ -77,6 +79,50 @@ const Bubble = ({ wording, variables = [], values, muted }) => {
     );
 };
 
+const VARIABLE_GROUPS = [
+    ['message', 'This message'], ['customer', 'About the customer'], ['reseller', 'About the reseller'],
+    ['business', 'Your business'],
+];
+
+// The "Add variable" button and its list: every detail the app can fill in for
+// this message, by name, with an example of what will be sent.
+const AddVariable = ({ variables, counts, onPick }) => {
+    const [anchor, setAnchor] = useState(null);
+    const items = VARIABLE_GROUPS.flatMap(([group, title]) => {
+        // Those still free to pick come first.
+        const inGroup = variables.filter(v => (v.group || 'message') === group)
+            .sort((a, b) => Boolean(counts[a.key]) - Boolean(counts[b.key]));
+        if (!inGroup.length) return [];
+        return [
+            <ListSubheader key={group} sx={{ lineHeight: '32px', fontWeight: 700, bgcolor: 'background.paper' }}>{title}</ListSubheader>,
+            ...inGroup.map(v => {
+                const used = Boolean(counts[v.key]);
+                const empty = v.available === false;
+                return (
+                    <MenuItem key={v.key} disabled={used || empty} onClick={() => { setAnchor(null); onPick(v); }} sx={{ gap: 2 }}>
+                        <ListItemText primary={v.label} secondary={empty ? 'Fill it in under Business Details first'
+                            : <>For example: <bdi>{v.example}</bdi></>}
+                            primaryTypographyProps={{ fontWeight: 600 }} secondaryTypographyProps={{ noWrap: true }} />
+                        {used && <Typography variant="caption" sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                            <CheckIcon sx={{ fontSize: 16 }} />In the text</Typography>}
+                    </MenuItem>
+                );
+            }),
+        ];
+    });
+    return (
+        <>
+            <Button variant="contained" disableElevation startIcon={<AddIcon />} onClick={(e) => setAnchor(e.currentTarget)}
+                aria-haspopup="menu" aria-expanded={Boolean(anchor)} sx={buttonSx}>Add variable</Button>
+            <Menu anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)} disableRestoreFocus
+                MenuListProps={{ dense: true, 'aria-label': 'Variables' }}
+                PaperProps={{ sx: { width: 340, maxWidth: 'calc(100vw - 32px)', maxHeight: '60vh', borderRadius: '12px' } }}>
+                {items}
+            </Menu>
+        </>
+    );
+};
+
 // One dialog for both kinds: `message` (goes to Meta) or `manual` (saved at once).
 const EditDialog = ({ message, manual, defaultLanguage, onClose, onSave }) => {
     const theme = useTheme();
@@ -86,39 +132,60 @@ const EditDialog = ({ message, manual, defaultLanguage, onClose, onSave }) => {
         header: source.header || '', body: source.body || '', footer: source.footer || '',
         buttons: (source.buttons || []).map(b => ({ ...b })), language: source.language || defaultLanguage,
     }), []); // eslint-disable-line react-hooks/exhaustive-deps
+    const { label, when, variables } = manual || message;
     const [form, setForm] = useState(start);
+    // The text as typed, with variables by name; form.body holds it by key.
+    const [shown, setShown] = useState(() => toLabels(start.body, variables));
     const [languagePicked, setLanguagePicked] = useState(false);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
     const bodyRef = useRef(null);
     const caret = useRef({});
 
-    const { label, when, variables } = manual || message;
-    const { errors, counts } = manual
+    const { errors: found, counts } = manual
         ? validateManualText(form.body, variables)
         : validateItem({ ...form, name: 'x', variables, fixed_order: message.fixed_order });
+    const named = (text) => toLabels(text, variables);
+    const errors = found.map(named);
+    if (hasBrokenVariable(shown)) errors.push('Part of a variable was deleted. Remove what is left of it and add it again');
+    const missing = variables.filter(v => v.required && !counts[v.key]);
     const dirty = JSON.stringify(form) !== JSON.stringify(start);
+    const arabic = manual ? looksArabic(form.body) : form.language === 'ar';
+    const examples = Object.fromEntries(variables.filter(v => v.example).map(v => [v.key, shownValue(v.key, v.example, arabic)]));
     const lost = !manual && !message.pending ? (message.current?.unsupported || []) : [];
 
-    const setBody = (body) => setForm(f => {
-        // Follow the script being typed until the owner picks a language.
-        const language = languagePicked || !body.trim() ? f.language
-            : looksArabic(body) ? 'ar' : (f.language === 'ar' ? (defaultLanguage === 'ar' ? 'en' : defaultLanguage) : f.language);
-        return { ...f, body, language };
-    });
+    const setText = (text) => {
+        setShown(text);
+        const body = toKeys(text, variables);
+        setForm(f => {
+            // Follow the script being typed until the owner picks a language.
+            const language = languagePicked || !body.trim() ? f.language
+                : looksArabic(body) ? 'ar' : (f.language === 'ar' ? (defaultLanguage === 'ar' ? 'en' : defaultLanguage) : f.language);
+            return { ...f, body, language };
+        });
+    };
     const rememberCaret = (e) => { caret.current = { start: e.target.selectionStart, end: e.target.selectionEnd }; };
-    const insert = (key) => {
-        const { text, caret: at } = insertAt(form.body, caret.current.start, caret.current.end, key);
-        setBody(text);
+    const change = ({ text, caret: at }) => {
+        setText(text);
         caret.current = { start: at, end: at };
         window.requestAnimationFrame(() => {
             bodyRef.current?.focus();
             bodyRef.current?.setSelectionRange?.(at, at);
         });
     };
+    const insert = (v) => change(insertVariable(shown, caret.current.start, caret.current.end, v.label));
+    const onBodyKey = (e) => {
+        const { selectionStart: from, selectionEnd: to } = e.target;
+        const next = e.key === 'Backspace' && from === to && removeVariableBefore(shown, from);
+        if (next) {
+            e.preventDefault();
+            change(next);
+        }
+    };
     const useDefault = () => {
-        if (manual) setBody(manual.default);
+        if (manual) setText(named(manual.default));
         else {
+            setShown(named(message.default.body));
             setLanguagePicked(false);
             setForm({ ...message.default, header: message.default.header || '', footer: message.default.footer || '', language: 'en' });
         }
@@ -129,7 +196,7 @@ const EditDialog = ({ message, manual, defaultLanguage, onClose, onSave }) => {
         try {
             await onSave(form);
         } catch (err) {
-            setError(errText(err, 'The message could not be saved.'));
+            setError(named(errText(err, 'The message could not be saved.')));
             setSaving(false);
         }
     };
@@ -158,30 +225,28 @@ const EditDialog = ({ message, manual, defaultLanguage, onClose, onSave }) => {
                             </Alert>
                         )}
                         <Box>
-                            <TextField fullWidth multiline minRows={5} label="Message" value={form.body}
+                            <TextField fullWidth multiline minRows={5} label="Message" value={shown}
                                 inputRef={bodyRef} inputProps={{ dir: 'auto' }}
-                                onChange={(e) => { setBody(e.target.value); rememberCaret(e); }}
-                                onSelect={rememberCaret} onFocus={rememberCaret}
+                                onChange={(e) => { setText(e.target.value); rememberCaret(e); }}
+                                onSelect={rememberCaret} onFocus={rememberCaret} onKeyDown={onBodyKey}
                                 helperText={`${form.body.length}/${LIMITS.body}`}
                                 FormHelperTextProps={{ sx: { textAlign: 'right', mr: 0 } }} sx={fieldSx} />
                             {variables.length > 0 ? (
-                                <>
-                                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.75 }}>
-                                        The app fills these in for each person. Tap one to add it where you're typing:
+                                <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 1.5, rowGap: 1 }}>
+                                    <AddVariable variables={variables} counts={counts} onPick={insert} />
+                                    <Typography variant="caption" color="text.secondary" sx={{ flex: '1 1 200px' }}>
+                                        Variables are the parts in {'{ }'}. The app fills them in for each person.
                                     </Typography>
-                                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
-                                        {variables.map(v => {
-                                            const n = counts[v.key] || 0;
-                                            const needed = manual ? v.required : v.required !== false;
-                                            return (
-                                                <Chip key={v.key} label={v.label} disabled={n === 1} onClick={() => insert(v.key)}
-                                                    color={n === 1 ? 'default' : n > 1 || needed ? 'error' : 'primary'}
-                                                    variant={n === 1 ? 'filled' : 'outlined'}
-                                                    aria-label={n === 1 ? `${v.label} is in the text` : `Add ${v.label}`} />
-                                            );
-                                        })}
-                                    </Box>
-                                </>
+                                    {missing.length > 0 && (
+                                        <Box sx={{ flexBasis: '100%', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 0.75 }}>
+                                            <Typography variant="caption" color="error">Still needed:</Typography>
+                                            {missing.map(v => (
+                                                <Chip key={v.key} size="small" color="error" variant="outlined" icon={<AddIcon />} label={v.label}
+                                                    onClick={() => insert(v)} aria-label={`Add ${v.label}`} />
+                                            ))}
+                                        </Box>
+                                    )}
+                                </Box>
                             ) : (
                                 <Typography variant="caption" color="text.secondary">This message is the same for everyone.</Typography>
                             )}
@@ -205,7 +270,7 @@ const EditDialog = ({ message, manual, defaultLanguage, onClose, onSave }) => {
                     </Stack>
                     <Box>
                         <Typography variant="subtitle2" sx={{ mb: 1 }}>Example</Typography>
-                        <Bubble wording={form} values={manual ? MANUAL_SAMPLES : message.sample_values} />
+                        <Bubble wording={form} values={examples} />
                         <Button size="small" onClick={useDefault} sx={{ ...buttonSx, mt: 1.5 }}>Start from the app's wording</Button>
                         {dirty && errors.length > 0 && (
                             <Alert severity="error" sx={{ mt: 1.5, borderRadius: '12px' }}>
@@ -231,10 +296,6 @@ const EditDialog = ({ message, manual, defaultLanguage, onClose, onSave }) => {
             </DialogActions>
         </Dialog>
     );
-};
-
-const MANUAL_SAMPLES = {
-    customer_name: 'Ali', amount: '25.00', balance: '0.00', expiry_date: '2027-01-31', pay_url: 'https://…/pay?token=…',
 };
 
 const MessageCard = ({ message, canEdit, busy, onEdit, onDiscard }) => {

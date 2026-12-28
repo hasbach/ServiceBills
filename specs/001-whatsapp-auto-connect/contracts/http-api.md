@@ -204,7 +204,7 @@ This works for every connection method (FR-015d). It requires `mode='api'` with 
 
 The Settings → Message Templates screen. Admin only, `whatsapp` module.
 
-- **GET `/api/whatsapp/messages`**: `mode`, `language`, `can_edit`, `blocked_reason`, `messages` (every catalog entry with `label`, `when`, `variables`, `sample_values`, `default`, `current` and `pending` wording) and `manual` (the wa.me texts). A wording has `header`, `body`, `footer`, `buttons` with named variables, `language`, `status`, `rejected_reason` in plain words, and `unsupported` (parts the editor can't keep).
+- **GET `/api/whatsapp/messages`**: `mode`, `language`, `can_edit`, `blocked_reason`, `messages` (every catalog entry with `label`, `when`, `variables`, `default`, `current` and `pending` wording) and `manual` (the wa.me texts). A wording has `header`, `body`, `footer`, `buttons` with named variables, `language`, `status`, `rejected_reason` in plain words, and `unsupported` (parts the editor can't keep). A variable has `key`, `label`, `group` (message, customer, reseller, business), `required`, `example`, and for business details `available` (false while the business hasn't filled it in).
 - **POST `/api/whatsapp/messages/<key>`** `{language, header, body, footer, buttons}`: submits the wording to Meta under a new name. 200 `{message}`, 400 `{error}`, 402 when the plan has no API messaging.
 - **POST `/api/whatsapp/messages/<key>/discard`**: the wording in review no longer takes over.
 - **PUT `/api/whatsapp/messages/manual/<field>`** `{text}`: saves a wa.me text; applies at once.

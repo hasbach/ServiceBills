@@ -83,3 +83,18 @@ test('a receipt during an overpayment refresh requests fresh rows and ignores th
     expect(screen.queryByText('Bob Route')).not.toBeInTheDocument();
     expect(screen.getByText('Carol Route')).toBeInTheDocument();
 });
+test('the hand-sent WhatsApp text after a payment has the customer details filled in', async () => {
+    const open = jest.spyOn(window, 'open').mockImplementation(() => null);
+    mockApi.fetchWhatsAppDeeplinkSettings.mockResolvedValue({ data: { settings: { enabled: true, mode: 'deeplink',
+        deeplink_msg_payment: 'Hi {customer_name}, ${amount} for {plan} ({plan_price}). Call DeltaNet.' } } });
+    mockApi.fetchPayments.mockResolvedValue({ data: { payments: [{ ...first, customer_phone: '+961 70 123456',
+        message_fields: { customer_name: 'Alice Route', plan: 'Gold', plan_price: '$20.00' } }, second], total: 2, totals } });
+    await openPayment();
+    mockApi.markPaymentAsPaid.mockResolvedValue({ data: { message: 'Paid', payment: { ...first, paid: true } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Payment' }));
+    await waitFor(() => expect(open).toHaveBeenCalled());
+    const url = new URL(open.mock.calls[0][0]);
+    expect(url.pathname).toBe('/96170123456');
+    expect(url.searchParams.get('text')).toBe('Hi Alice Route, $20.00 for Gold ($20.00). Call DeltaNet.');
+    open.mockRestore();
+});

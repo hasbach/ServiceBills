@@ -284,7 +284,7 @@ def test_meta_refusal_changes_nothing(app, client, meta):
 
 @pytest.mark.parametrize("body,needle", [
     ("Hello {customer_name}, thanks for ${amount}. Bye", "Missing variable {balance}"),
-    (NEW_BODY + " {plan}.", "Unknown variable {plan}"),
+    (NEW_BODY + " {eta}.", "Unknown variable {eta}"),
     (NEW_BODY + " {{1}}.", "named variables"),
     ("", "empty"),
     (["x"], "must be text"),
@@ -299,7 +299,7 @@ def test_invalid_wording_never_reaches_meta(app, client, meta, body, needle):
 def test_own_template_without_a_variable_can_be_reworded_without_it(app, client, meta):
     hdr, tid = _tenant(client, "ed_less", templates=[("subscription_renewal", "Hi {{1}}, plan {{2}} is on.")])
     msg = _message(client, hdr, "subscription_renewed")
-    assert [v["key"] for v in msg["variables"] if not v["required"]] == ["expiry_date", "balance"]
+    assert [v["key"] for v in msg["variables"] if v["required"]] == ["customer_name", "plan"]
     for body in ("Welcome back {customer_name}, {plan} is on.", "Hey {customer_name}, {plan} is active."):
         r = _edit(client, hdr, "subscription_renewed", body)
         assert r.status_code == 200, r.get_json()
@@ -382,6 +382,142 @@ def test_payment_link_keeps_its_button(app, client, meta):
     _send(tid, "payment_link", {"view_token": "TOK"})
     assert meta.sent[-1]["template"]["components"] == [
         {"type": "button", "sub_type": "url", "index": "0", "parameters": [{"type": "text", "text": "TOK"}]}]
+
+
+# ---- "Add variable": details beyond the message's own --------------------------------
+
+def _customer(tid, **extra):
+    plan = appmod.SubscriptionPlan(tenant_id=tid, name="Gold", price=30, billing_cycle="monthly")
+    appmod.db.session.add(plan)
+    appmod.db.session.flush()
+    fields = dict(name="Ali", phone="96170123456", address="Main  St,\n floor 2", balance=-25, discount=5,
+                  subscription_start_date=appmod.datetime(2026, 11, 1),
+                  subscription_expiry_date=appmod.datetime(2026, 12, 1), notes="SECRET-NOTE",
+                  pppoe_username="SECRET-LOGIN", subscription_plan_id=plan.id)
+    cust = appmod.Customer(tenant_id=tid, **dict(fields, **extra))
+    appmod.db.session.add(cust)
+    appmod.db.session.commit()
+    return cust
+
+
+def _business(tid, **fields):
+    b = appmod.BusinessSettings.query.filter_by(tenant_id=tid).first()
+    if b is None:
+        b = appmod.BusinessSettings(tenant_id=tid, business_name="Biz", address="", mobile="")
+        appmod.db.session.add(b)
+    for k, v in fields.items():
+        setattr(b, k, v)
+    appmod.db.session.commit()
+
+
+CONTEXTS = {
+    "payment_paid": {"amount": 10, "balance": 5}, "payment_link": {"view_token": "TOK", "amount": 25, "currency": "USD"},
+    "bulk_outage": {"message": "Fiber cut"}, "bulk_maintenance": {"location": "Hamra", "estimated_time": "2 hours"},
+    "bulk_feature": {"message": "Speed"}, "bulk_offer": {"message": "Sale"},
+    "subscription_created": {"plan_name": "Gold", "expiry_date": "2026-12-01", "balance": -25},
+    "subscription_renewed": {"expiry_date": "2026-12-01"},
+}
+
+
+@pytest.mark.parametrize("key", [k for k in wst.CATALOG if not k.startswith("forward_")])
+def test_every_offered_variable_is_really_filled(app, client, meta, key):
+    hdr, tid = _tenant(client, "ed_x_" + key[:20], template_bulk_outage="outage_alert")
+    _business(tid, business_name="DeltaNet", mobile="01 222 333", address="Tyre", email="a@b.co", website="b.co")
+    meta.create_status = "APPROVED"
+    offered = [v for v in _message(client, hdr, key)["variables"]]
+    assert all(v["example"] and v["label"] and v.get("available", True) for v in offered)
+    body = "Start " + " ".join("%s={%s};" % (v["key"], v["key"]) for v in offered) + " end."
+    r = _edit(client, hdr, key, body)
+    assert r.status_code == 200, r.get_json()
+    if key.startswith("reseller_"):
+        appmod.send_reseller_whatsapp(tid, 1, "Samir", "96170111222", key,
+                                      {"amount": 10, "balance": 5, "customer_name": "Ali"})
+    else:
+        res = appmod.send_whatsapp_message(_customer(tid), key, CONTEXTS.get(key, {}))
+        assert res["success"], res
+    text = _sent_text(meta)
+    values = dict(p.split("=", 1) for p in text[len("Start "):-len("; end.")].split("; "))
+    assert set(values) == {v["key"] for v in offered}
+    assert "SECRET" not in text and "not set" not in text and not {"", "-", "N/A"} & set(values.values())
+    expected = {"business_name": "DeltaNet", "business_phone": "01 222 333", "business_address": "Tyre",
+                "business_email": "a@b.co", "business_website": "b.co", "reseller_name": "Samir",
+                "customer_name": "Ali", "customer_phone": "96170123456", "customer_address": "Main St, floor 2",
+                "plan": "Gold", "plan_price": "$25.00", "start_date": "2026-11-01", "expiry_date": "2026-12-01",
+                "bill_amount": "$25.00"}
+    assert {k: v for k, v in values.items() if k in expected} == {k: expected[k] for k in values if k in expected}
+
+
+def test_payment_link_with_variables_still_opens_the_right_page(app, client, meta):
+    hdr, tid = _tenant(client, "ed_payv")
+    meta.create_status = "APPROVED"
+    assert _edit(client, hdr, "payment_link", "Hi {customer_name}, {bill_amount} is due. Pay below.").status_code == 200
+    appmod.send_whatsapp_message(_customer(tid), "payment_link", {"view_token": "TOK", "amount": 1500000, "currency": "LBP"})
+    assert _sent_text(meta) == "Hi Ali, 1,500,000 LBP is due. Pay below."
+    assert meta.sent[-1]["template"]["components"][-1]["parameters"] == [{"type": "text", "text": "TOK"}]
+
+
+@pytest.mark.parametrize("language,words", [("en", "not set"), ("ar", "غير محدد"), ("fr", "non renseigné")])
+def test_a_customer_without_the_detail_gets_words_not_a_dash(app, client, meta, language, words):
+    hdr, tid = _tenant(client, "ed_none_" + language)
+    meta.create_status = "APPROVED"
+    assert _edit(client, hdr, body=NEW_BODY + " Address: {customer_address}, ok.", language=language).status_code == 200
+    appmod.send_whatsapp_message(_customer(tid, address=" "), "payment_paid", {"amount": 10, "balance": 5})
+    assert _sent_text(meta).endswith("Address: %s, ok." % words)
+
+
+def test_phone_numbers_stay_readable_among_arabic_words(app, client, meta):
+    hdr, tid = _tenant(client, "ed_tel", language="ar")
+    _business(tid, mobile="01 222 333")
+    meta.create_status = "APPROVED"
+    assert _edit(client, hdr, body=ARABIC + " اتصل على {business_phone} الآن.", language="ar").status_code == 200
+    _send(tid)
+    assert _sent_text(meta).endswith("اتصل على 01222333 الآن.")
+
+
+def test_business_details_not_filled_in_cannot_be_picked(app, client, meta):
+    hdr, tid = _tenant(client, "ed_biz")
+    _business(tid, mobile="01 222 333", email=None)
+    offered = {v["key"]: v for v in _message(client, hdr, "payment_paid")["variables"]}
+    assert offered["business_phone"]["available"] and offered["business_phone"]["example"] == "01 222 333"
+    assert not offered["business_email"]["available"]
+    r = _edit(client, hdr, body=NEW_BODY + " Write to {business_email} now.")
+    assert r.status_code == 400 and "Business Details" in r.get_json()["error"] and meta.templates == {}
+    r = client.put("/api/whatsapp/messages/manual/deeplink_msg_payment", headers=hdr, json={"text": "Mail {business_email}!"})
+    assert r.status_code == 400 and "Business Details" in r.get_json()["error"]
+
+
+@pytest.mark.parametrize("key,body,needle", [
+    ("payment_paid", NEW_BODY + " {customer_phone} {plan} ok.", "words between {customer_phone} and {plan}"),
+    ("payment_paid", NEW_BODY + " {bill_amount} ok.", "Unknown variable {bill_amount}"),
+    ("payment_paid", NEW_BODY + " {plan}, {plan} ok.", "more than once"),
+    ("payment_paid", NEW_BODY + " {notes} ok.", "Unknown variable {notes}"),
+    ("reseller_credit_added", "Hi, {amount}, {balance}, {customer_phone} ok.", "Unknown variable {customer_phone}"),
+    ("forward_alert", "Customer {customer} says {message}, {business_name} ok.", "Unknown variable {business_name}"),
+])
+def test_extra_variables_that_cannot_be_used(app, client, meta, key, body, needle):
+    hdr, _ = _tenant(client, "ed_cannot")
+    r = _edit(client, hdr, key, body)
+    assert r.status_code == 400 and needle in r.get_json()["error"] and meta.templates == {}
+
+
+def test_an_edited_message_reopens_with_its_extra_variables(app, client, meta):
+    hdr, _ = _tenant(client, "ed_reopen")
+    body = NEW_BODY.replace("See you", "Your plan is {plan}. See you")
+    assert _edit(client, hdr, body=body).get_json()["message"]["pending"]["body"] == body
+
+
+def test_business_details_come_from_the_right_tenant(app, client, meta):
+    a, tid_a = _tenant(client, "ed_ba", waba="WA")
+    b, tid_b = _tenant(client, "ed_bb", waba="WB")
+    _business(tid_a, business_name="Alpha")
+    _business(tid_b, business_name="Beta")
+    meta.create_status = "APPROVED"
+    for hdr in (a, b):
+        assert _edit(client, hdr, body=NEW_BODY + " From {business_name}.").status_code == 200
+    _send(tid_a)
+    assert _sent_text(meta, "WA").endswith("From Alpha.")
+    _send(tid_b)
+    assert _sent_text(meta, "WB").endswith("From Beta.")
 
 
 # ---- tenants stay apart -----------------------------------------------------------
@@ -482,7 +618,7 @@ def test_manual_texts(app, client, meta):
     text = "مرحبا {customer_name}، وصلتنا دفعتك ${amount}."
     assert client.put(url, headers=hdr, json={"text": text}).get_json()["message"]["text"] == text
     assert client.get("/api/whatsapp-settings/deeplink", headers=hdr).get_json()["settings"]["deeplink_msg_payment"] == text
-    r = client.put(url, headers=hdr, json={"text": "Hi {customer_name}, balance {balance}"})
+    r = client.put(url, headers=hdr, json={"text": "Hi {customer_name}, balance {balance}."})
     assert r.status_code == 400 and "{balance}" in r.get_json()["error"]
     r = client.put("/api/whatsapp/messages/manual/deeplink_msg_payment_link", headers=hdr, json={"text": "Pay now"})
     assert r.status_code == 400 and "{pay_url}" in r.get_json()["error"]
@@ -490,6 +626,27 @@ def test_manual_texts(app, client, meta):
     for field, entry in wst.MANUAL_MESSAGES.items():
         assert wst.validate_manual(field, entry["default"]) == []
         assert getattr(appmod.WhatsAppSettings, field).default.arg == entry["default"]
+
+
+def test_hand_sent_texts_get_customer_and_business_details(app, client, meta):
+    hdr, tid = _tenant(client, "ed_hand")
+    _business(tid, business_name="DeltaNet", mobile="01 222 333")
+    text = "Hi {customer_name}, {plan} at {plan_price}. Call {business_name} on {business_phone}."
+    r = client.put("/api/whatsapp/messages/manual/deeplink_msg_payment", headers=hdr, json={"text": text})
+    assert r.status_code == 200 and r.get_json()["message"]["text"] == text
+    got = client.get("/api/whatsapp-settings/deeplink", headers=hdr).get_json()["settings"]["deeplink_msg_payment"]
+    assert got == "Hi {customer_name}, {plan} at {plan_price}. Call DeltaNet on 01 222 333."
+    cust = _customer(tid)
+    appmod.db.session.add(appmod.Payment(tenant_id=tid, customer_id=cust.id, amount=25, date=appmod.datetime.utcnow()))
+    appmod.db.session.commit()
+    rows = [client.get("/api/customers", headers=hdr).get_json()["customers"][0],
+            client.get("/api/payments", headers=hdr).get_json()["payments"][0]]
+    browser_fills = {"customer_name", "amount", "balance", "expiry_date", "pay_url", "bill_amount"}
+    for fields in (row["message_fields"] for row in rows):
+        assert fields["plan"] == "Gold" and fields["plan_price"] == "$25.00"
+        for field in wst.MANUAL_MESSAGES:
+            keys = {k for k, _ in wst.manual_variables(field)} - set(wst.BUSINESS_VARIABLES)
+            assert keys <= browser_fills | set(fields)
 
 
 # ---- migration ------------------------------------------------------------------------------
