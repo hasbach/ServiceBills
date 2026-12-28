@@ -11200,7 +11200,7 @@ def _wa_legacy_params(event_type, customer, context):
         amount_str = f"{float(context.get('amount', 0)):.2f}"
         balance_str = f"{float(context.get('balance', customer.balance)):.2f}"
         user_body_params = [customer.name, amount_str, balance_str]
-    elif event_type == 'subscription_renewed':
+    elif event_type in ('subscription_created', 'subscription_renewed'):
         expiry_date = str(context.get('expiry_date', ''))
         plan_name = str(context.get('plan_name', customer.subscription_plan.name if customer.subscription_plan else 'N/A'))
         balance_str = f"{float(context.get('balance', customer.balance)):.2f}"

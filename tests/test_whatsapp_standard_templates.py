@@ -49,8 +49,9 @@ def test_legacy_param_order_unchanged(app, client):
                                subscription_expiry_date=datetime(2026, 12, 1))
         assert appmod._wa_legacy_params("payment_paid", cust, {"amount": 10}) == ["Ali", "10.00", "5.00"]
         assert appmod._wa_legacy_params("bulk_maintenance", cust, {"location": "L", "estimated_time": "E"}) == ["L", "E"]
-        # subscription_created never had a mapping: legacy behaviour (no params) is kept.
-        assert appmod._wa_legacy_params("subscription_created", cust, {"plan_name": "Gold"}) == []
+        # Without these, a tenant's own template was filled with "-" for every variable.
+        assert appmod._wa_legacy_params("subscription_created", cust, {
+            "plan_name": "Gold", "expiry_date": "2026-12-01"}) == ["Ali", "Gold", "2026-12-01", "5.00"]
 
 
 # ---- validation -------------------------------------------------------------
