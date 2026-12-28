@@ -39,7 +39,7 @@
 | 2 | Select **Payment confirmation**. Edit one sentence of the wording and show the variable chips (Customer name, Amount, Balance) | "Businesses edit the wording; required variables are enforced." |
 | 3 | Click **Submit** and show the result **PENDING** | "Template submitted to Meta for review via the API." |
 | 4 | Open WhatsApp Manager → Message templates for the Beta Marketing Solutions account, and show the same template listed | "The template is created in the customer's WhatsApp Business Account." |
-| 5 | Optional: open the WhatsApp Templates tab in ServiceBills and show the status | "Status updates arrive by webhook (message_template_status_update)." |
+| 5 | Optional: open the Message Templates tab in ServiceBills and show the status | "Status updates arrive by webhook (message_template_status_update)." |
 
 ## Submission notes (paste into App Review → `whatsapp_business_messaging` → "How will your app use this permission")
 

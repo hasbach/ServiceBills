@@ -58,6 +58,8 @@ import functools
 import whatsapp_inbox
 import wa_campaigns
 import wa_connect
+import wa_messages
+import wa_standard_templates
 from flask_bcrypt import Bcrypt
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required, JWTManager, verify_jwt_in_request
 try:
@@ -1862,6 +1864,10 @@ class WhatsAppSettings(db.Model):
     # Task 11) -- BODY has zero {{n}} placeholders by design, a URL button's
     # {{1}} is filled from the link's view_token instead.
     template_payment_link = db.Column(db.String(200), nullable=True, default='payment_link')
+    template_reseller_credit_added = db.Column(db.String(200), nullable=True, default='reseller_credit_added')
+    template_reseller_discount_applied = db.Column(db.String(200), nullable=True, default='reseller_discount_applied')
+    template_reseller_customer_renewed = db.Column(db.String(200), nullable=True, default='reseller_customer_renewed')
+    template_reseller_payment_collected = db.Column(db.String(200), nullable=True, default='reseller_payment_collected')
     # Template language code
     template_language = db.Column(db.String(20), nullable=True, default='en')
     # Deep-link message templates (plain text for wa.me links)
@@ -1957,6 +1963,10 @@ class WhatsAppSettings(db.Model):
             'template_bulk_feature': self.template_bulk_feature or 'feature_update',
             'template_bulk_offer': self.template_bulk_offer or 'special_offer',
             'template_payment_link': self.template_payment_link or 'payment_link',
+            'template_reseller_credit_added': self.template_reseller_credit_added or 'reseller_credit_added',
+            'template_reseller_discount_applied': self.template_reseller_discount_applied or 'reseller_discount_applied',
+            'template_reseller_customer_renewed': self.template_reseller_customer_renewed or 'reseller_customer_renewed',
+            'template_reseller_payment_collected': self.template_reseller_payment_collected or 'reseller_payment_collected',
             'template_language': self.template_language or 'en',
             'deeplink_msg_payment': self.deeplink_msg_payment or 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!',
             'deeplink_msg_renewal': self.deeplink_msg_renewal or 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!',
@@ -1991,6 +2001,9 @@ class WhatsAppTemplate(db.Model):
     # NULL means the legacy fixed parameter order.
     standard_key = db.Column(db.String(40), nullable=True)
     param_map = db.Column(db.JSON, nullable=True)
+    # A new wording waiting for Meta's approval; it then replaces the template
+    # in use for standard_key (wa_messages.apply_status).
+    activate_when_approved = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -5490,6 +5503,7 @@ def send_daily_whatsapp_keepalive(tenant_id):
         url = f'https://graph.facebook.com/{api_version}/{settings.phone_number_id}/messages'
         headers = {'Authorization': f'Bearer {settings.access_token}', 'Content-Type': 'application/json'}
         tmpl_name = settings.template_forward_keepalive or 'daily_checkin'
+        tmpl_language = wa_messages.language_for(sys.modules[__name__], settings, tmpl_name) or 'en'
         to_phone = normalize_whatsapp_phone(settings.forwarding_mobile)
 
         def send_with_params(params):
@@ -5497,7 +5511,7 @@ def send_daily_whatsapp_keepalive(tenant_id):
                 'messaging_product': 'whatsapp',
                 'to': to_phone,
                 'type': 'template',
-                'template': {'name': tmpl_name, 'language': {'code': settings.template_language or 'en'}}
+                'template': {'name': tmpl_name, 'language': {'code': tmpl_language}}
             }
             if params:
                 payload['template']['components'] = [
@@ -5894,9 +5908,11 @@ def refresh_agent_mode_network_status_with_context():
 def whatsapp_connection_health_with_context():
     """Hourly: re-check every live automatic (Embedded Signup) WhatsApp
     connection so a revoked token shows "Needs attention" within the hour
-    (SC-005) even when no webhook said so. Manual tenants are not polled."""
+    (SC-005) even when no webhook said so. Manual tenants are not polled, except
+    that every tenant's message wordings still in review are looked up."""
     with app.app_context():
         wa_connect.run_health_checks(sys.modules[__name__])
+        wa_messages.check_pending(sys.modules[__name__])
 
 
 @contextlib.contextmanager
@@ -10036,6 +10052,10 @@ def get_whatsapp_settings():
         'template_bulk_feature': 'feature_update',
         'template_bulk_offer': 'special_offer',
         'template_payment_link': 'payment_link',
+        'template_reseller_credit_added': 'reseller_credit_added',
+        'template_reseller_discount_applied': 'reseller_discount_applied',
+        'template_reseller_customer_renewed': 'reseller_customer_renewed',
+        'template_reseller_payment_collected': 'reseller_payment_collected',
         'template_language': 'en',
         'deeplink_msg_payment': 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!',
         'deeplink_msg_renewal': 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!',
@@ -10098,6 +10118,8 @@ def save_whatsapp_settings():
                   'template_subscription_created', 'template_subscription_renewed','template_payment_reminder', 'template_current_balance',
                   'template_forward_alert', 'template_bulk_outage', 'template_bulk_maintenance', 'template_bulk_feature', 'template_bulk_offer',
                   'template_payment_link',
+                  'template_reseller_credit_added', 'template_reseller_discount_applied',
+                  'template_reseller_customer_renewed', 'template_reseller_payment_collected',
                   'template_language','deeplink_msg_payment','deeplink_msg_renewal', 'deeplink_msg_payment_link',
                   'deeplink_msg_payment_reminder', 'deeplink_msg_current_balance',
                   'forwarding_mobile', 'webhook_verify_token', 'auto_reply_enabled', 'auto_reply_message',
@@ -10107,6 +10129,11 @@ def save_whatsapp_settings():
             # Credentials of an Embedded Signup connection come only from the
             # connect flow; the form must not overwrite them (GET blanks them).
             fields = [f for f in fields if f not in _WA_CREDENTIAL_FIELDS]
+        for key, entry in wa_standard_templates.CATALOG.items():
+            # Picking another template by hand overrides a wording still in review.
+            f = entry['settings_field']
+            if settings.id and f in data and data[f] != wa_messages.active_name(settings, key):
+                wa_messages.drop_candidates(sys.modules[__name__], settings.tenant_id, key)
         for f in fields:
             if f in data:
                 setattr(settings, f, data[f])
@@ -10738,32 +10765,13 @@ def sync_whatsapp_templates():
     if not settings.access_token or not settings.business_account_id:
         return jsonify({'error': 'Please configure your WABA ID and Access Token first.'}), 400
     try:
-        api_version = settings.api_version or 'v19.0'
-        url = f'https://graph.facebook.com/{api_version}/{settings.business_account_id}/message_templates?limit=100'
-        headers = {'Authorization': f'Bearer {settings.access_token}'}
-        resp = requests.get(url, headers=headers, timeout=10)
-        if not resp.ok:
-            return jsonify({'error': _parse_meta_error(resp)}), 400
-        remote = resp.json().get('data', [])
-        synced = 0
-        for t in remote:
-            name = t.get('name')
-            language = t.get('language', 'en')
-            if not name:
-                continue
-            row = tenant_query(WhatsAppTemplate).filter_by(name=name, language=language).first()
-            if not row:
-                row = new_for_tenant(WhatsAppTemplate, name=name, language=language, components=t.get('components', []))
-                db.session.add(row)
-            row.category = t.get('category', 'MARKETING')
-            row.status = t.get('status', 'PENDING')
-            row.components = t.get('components', [])
-            row.meta_template_id = t.get('id')
-            row.updated_at = datetime.utcnow()
-            synced += 1
+        synced = wa_messages.sync_templates(sys.modules[__name__], settings)
         db.session.commit()
         return jsonify({'message': f'Synced {synced} template(s) from Meta.',
                          'templates': [t.to_dict() for t in tenant_query(WhatsAppTemplate).all()]}), 200
+    except wa_messages.SyncError as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -10868,7 +10876,7 @@ def update_whatsapp_template(template_id):
     if not row:
         return jsonify({'error': 'Template not found.'}), 404
     if row.status == 'APPROVED':
-        return jsonify({'error': 'An approved template cannot be edited -- create a new template instead.'}), 400
+        return jsonify({'error': 'An approved template cannot be edited here -- change its wording in the Message Templates list, or create a new template.'}), 400
     if not row.meta_template_id:
         return jsonify({'error': 'This template has no known Meta template ID to edit.'}), 400
 
@@ -11249,7 +11257,7 @@ def _wa_legacy_params(event_type, customer, context):
 def _wa_semantic_params(event_type, customer, context):
     """Same values as _wa_legacy_params, keyed by the semantic variable names of
     wa_standard_templates.CATALOG (in that catalog's legacy order), or None for
-    events the catalog doesn't cover (reseller templates, custom sends)."""
+    events the catalog doesn't cover (custom sends)."""
     context = context or {}
     balance = lambda: f"{float(context.get('balance', customer.balance)):.2f}"
     plan = lambda: str(context.get('plan_name', customer.subscription_plan.name if customer.subscription_plan else 'N/A'))
@@ -11271,6 +11279,11 @@ def _wa_semantic_params(event_type, customer, context):
         return {'location': context.get('location', ''), 'eta': context.get('estimated_time', '')}
     if event_type in ('bulk_feature', 'bulk_offer'):
         return {'message': context.get('message', '')}
+    if event_type in ('reseller_credit_added', 'reseller_discount_applied', 'reseller_payment_collected'):
+        return {'amount': f"{float(context.get('amount', 0)):.2f}", 'balance': f"{float(context.get('balance', 0)):.2f}"}
+    if event_type == 'reseller_customer_renewed':
+        return {'customer_name': context.get('customer_name', 'Unknown'),
+                'balance': f"{float(context.get('balance', 0)):.2f}"}
     return None
 
 
@@ -11342,14 +11355,8 @@ def send_whatsapp_message(customer, event_type, context=None):
             template_name = getattr(settings, 'template_current_balance', None) or 'current_balance'
         elif event_type == 'payment_link':
             template_name = getattr(settings, 'template_payment_link', None) or 'payment_link'
-        elif event_type == 'reseller_credit_added':
-            template_name = 'reseller_credit_added'
-        elif event_type == 'reseller_discount_applied':
-            template_name = 'reseller_discount_applied'
-        elif event_type == 'reseller_customer_renewed':
-            template_name = 'reseller_customer_renewed'
-        elif event_type == 'reseller_payment_collected':
-            template_name = 'reseller_payment_collected'
+        elif event_type.startswith('reseller_') and event_type in wa_standard_templates.CATALOG:
+            template_name = wa_messages.active_name(settings, event_type)
         elif event_type.startswith('bulk_'):
             template_name = getattr(settings, f'template_{event_type}', None)
             if not template_name:
@@ -11377,7 +11384,7 @@ def send_whatsapp_message(customer, event_type, context=None):
         template_dict = build_meta_template_payload(
             settings=settings,
             template_name=template_name,
-            default_language=settings.template_language or 'en',
+            default_language=wa_messages.language_for(sys.modules[__name__], settings, template_name) or 'en',
             user_body_params=user_body_params,
             user_header_params=user_header_params
         )
@@ -12299,13 +12306,21 @@ def whatsapp_webhook():
                         tpl_language = val.get('message_template_language')
                         tpl_new_status = val.get('event')
                         tpl_reason = val.get('reason')
+                        # Meta explains a format problem in words next to the code.
+                        tpl_info = val.get('rejection_info') or {}
+                        tpl_reason = ' '.join(t for t in (tpl_info.get('reason'), tpl_info.get('recommendation')) if t) or tpl_reason
+                        if tpl_new_status == 'REINSTATED':
+                            tpl_new_status = 'APPROVED'
                         if tpl_name and tpl_new_status:
-                            tpl_row = WhatsAppTemplate.query.filter_by(
-                                tenant_id=tpl_settings.tenant_id, name=tpl_name, language=tpl_language).first()
+                            # Templates use "en_US"; this webhook writes "en-US".
+                            tpl_row = WhatsAppTemplate.query.filter(
+                                WhatsAppTemplate.tenant_id == tpl_settings.tenant_id, WhatsAppTemplate.name == tpl_name,
+                                WhatsAppTemplate.language.in_([tpl_language, (tpl_language or '').replace('-', '_')])).first()
                             if tpl_row:
                                 tpl_row.status = tpl_new_status
-                                tpl_row.rejected_reason = tpl_reason
+                                tpl_row.rejected_reason = tpl_reason[:500] if tpl_reason else tpl_reason
                                 tpl_row.updated_at = datetime.utcnow()
+                                wa_messages.apply_status(sys.modules[__name__], tpl_settings, tpl_row)
                                 db.session.commit()
                                 logging.info(f"WhatsApp template status webhook: tenant_id={tpl_settings.tenant_id} name={tpl_name} -> {tpl_new_status}")
                             else:
@@ -12755,6 +12770,7 @@ whatsapp_inbox_routes.register_inbox_routes(app, sys.modules[__name__])
 
 import wa_connect_routes
 wa_connect_routes.register_wa_connect_routes(app, sys.modules[__name__])
+wa_messages.register_wa_message_routes(app, sys.modules[__name__])
 
 import customer_import
 customer_import.register_customer_import_routes(app, sys.modules[__name__])

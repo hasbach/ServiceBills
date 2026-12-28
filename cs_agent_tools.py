@@ -19,6 +19,8 @@ from sqlalchemy.orm import defer
 from flask import request, jsonify, current_app
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
 
+import wa_messages
+
 # Hard ceiling (seconds) on total network_diagnostic latency -- the olt_status/
 # secret_status job wait PLUS the cpe_locations follow-up combined. ElevenLabs'
 # own tool-webhook timeout is well under a minute; a diagnosis that arrives
@@ -911,7 +913,7 @@ def escalate_to_human(appmod, tenant_id, customer_id, reason, summary, phone=Non
 
             if fwd_phone:
                 tmpl_name = getattr(settings, 'template_forward_alert', None) or 'customer_reply_alert'
-                lang_code = getattr(settings, 'template_language', None) or 'ar'
+                lang_code = wa_messages.language_for(appmod, settings, tmpl_name) or 'ar'
                 api_version = getattr(settings, 'api_version', None) or 'v19.0'
                 url = f"https://graph.facebook.com/{api_version}/{settings.phone_number_id}/messages"
                 headers = {

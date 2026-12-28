@@ -162,7 +162,7 @@ Returns the catalog merged with the tenant's synced templates.
 - Validates every item (data-model.md §5).
 - Valid items are submitted one by one through the existing create path, which stores `standard_key` and `param_map`.
 - Invalid items are not submitted.
-- Each submitted name is written into the matching `WhatsAppSettings.template_*` field.
+- A submitted name is written into the matching `WhatsAppSettings.template_*` field once Meta approves it; until then the template in use stays (see Message templates below).
 
 **200**:
 
@@ -199,3 +199,12 @@ This works for every connection method (FR-015d). It requires `mode='api'` with 
 | `META_COEXISTENCE_ENABLED` | no (default `true`) | Kill switch if +961 turns out ineligible |
 | `META_WEBHOOK_VERIFY_TOKEN` | yes | Random string, set in the App Dashboard |
 | `META_GRAPH_VERSION` | no (default `v24.0`) | Used by the new code paths. Manual tenants keep their own `api_version`. |
+
+## Message templates (`wa_messages.py`)
+
+The Settings → Message Templates screen. Admin only, `whatsapp` module.
+
+- **GET `/api/whatsapp/messages`**: `mode`, `language`, `can_edit`, `blocked_reason`, `messages` (every catalog entry with `label`, `when`, `variables`, `sample_values`, `default`, `current` and `pending` wording) and `manual` (the wa.me texts). A wording has `header`, `body`, `footer`, `buttons` with named variables, `language`, `status`, `rejected_reason` in plain words, and `unsupported` (parts the editor can't keep).
+- **POST `/api/whatsapp/messages/<key>`** `{language, header, body, footer, buttons}`: submits the wording to Meta under a new name. 200 `{message}`, 400 `{error}`, 402 when the plan has no API messaging.
+- **POST `/api/whatsapp/messages/<key>/discard`**: the wording in review no longer takes over.
+- **PUT `/api/whatsapp/messages/manual/<field>`** `{text}`: saves a wa.me text; applies at once.

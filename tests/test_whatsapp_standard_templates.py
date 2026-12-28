@@ -14,7 +14,8 @@ from tests.conftest import make_tenant
 
 SEND_EVENTS = ["payment_paid", "subscription_created", "subscription_renewed", "payment_reminder",
                "current_balance", "payment_link", "bulk_outage", "bulk_maintenance",
-               "bulk_feature", "bulk_offer"]
+               "bulk_feature", "bulk_offer", "reseller_credit_added", "reseller_discount_applied",
+               "reseller_customer_renewed", "reseller_payment_collected"]
 
 
 def test_catalog_has_every_standard_key():
@@ -34,7 +35,7 @@ def test_catalog_variables_match_send_mapping(app, client, event):
                                subscription_expiry_date=datetime(2026, 12, 1))
         sem = appmod._wa_semantic_params(event, cust, {"amount": 10, "plan_name": "Gold",
                                                        "expiry_date": "2026-12-01", "view_token": "TOK",
-                                                       "message": "m", "location": "Hamra",
+                                                       "message": "m", "location": "Hamra", "customer_name": "Ali",
                                                        "estimated_time": "2h", "balance": 5})
     entry = wst.CATALOG[event]
     expected = [v["key"] for v in entry["variables"]] + [v["key"] for v in entry.get("button_variables", [])]
@@ -185,7 +186,9 @@ def test_submit_valid_and_invalid_items(app, client, monkeypatch):
         assert row.standard_key == "payment_paid"
         assert row.param_map == ["amount", "customer_name", "balance"]
         s = appmod.WhatsAppSettings.query.filter_by(tenant_id=tid).first()
-        assert s.template_payment_paid == "my_payment_conf"
+        # The template in use stays until Meta approves the new one.
+        assert s.template_payment_paid == "payment_confirmation"
+        assert row.activate_when_approved is True
         assert s.template_bulk_offer == "special_offer"      # invalid item left untouched
 
 

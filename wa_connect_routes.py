@@ -10,6 +10,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 
 import plans
 import wa_connect
+import wa_messages
 import wa_standard_templates as wst
 from config import Config
 from tenancy import current_tenant, current_tenant_id, require_module, tenant_query
@@ -194,7 +195,6 @@ def register_wa_connect_routes(app, appmod):
             return error
         data = request.get_json(silent=True) or {}
         language = (data.get('language') or settings.template_language or 'en').strip()
-        base_url = appmod._public_base_url(settings.tenant_id)
         results = []
         for item in data.get('items') or []:
             key = item.get('key')
@@ -204,27 +204,16 @@ def register_wa_connect_routes(app, appmod):
                 results.append({'key': key, 'ok': False, 'error': 'Unknown standard template.'})
                 continue
             if item.get('use_existing'):
+                wa_messages.drop_candidates(appmod, settings.tenant_id, key)
                 setattr(settings, entry['settings_field'], name)
                 results.append({'key': key, 'ok': True, 'status': 'EXISTING'})
                 continue
-            problems = wst.validate_item(key, item.get('header'), item.get('body'), item.get('footer'),
-                                         item.get('buttons'))
-            if not problems and not re.fullmatch(r'[a-z0-9_]{1,512}', name):
-                problems = ['Template name may only use lowercase letters, numbers and underscores.']
-            if problems:
-                results.append({'key': key, 'ok': False, 'error': ' '.join(problems)})
+            # A tenant whose current template works keeps sending it until
+            # Meta approves this one (wa_messages.submit_wording).
+            row, problem = wa_messages.submit_wording(appmod, settings, key, item, language=language, name=name)
+            if problem:
+                results.append({'key': key, 'ok': False, 'error': problem})
                 continue
-            components, param_map = wst.to_meta_components(
-                key, item.get('header'), item.get('body'), item.get('footer'), item.get('buttons'),
-                base_url=base_url)
-            row, meta_error = appmod._create_template_on_meta(
-                settings, name, language, entry['category'], components,
-                standard_key=key, param_map=param_map)
-            if meta_error:
-                results.append({'key': key, 'ok': False, 'error': meta_error})
-                continue
-            setattr(settings, entry['settings_field'], name)
-            db.session.flush()
             results.append({'key': key, 'ok': True, 'status': row.status, 'id': row.id})
         db.session.commit()
         return jsonify({'results': results}), 200

@@ -20,6 +20,7 @@ FOOTER_MAX = 60
 BUTTON_TEXT_MAX = 25
 
 _PLACEHOLDER = re.compile(r'\{([a-z_]+)\}')
+_META_VARIABLE = re.compile(r'\{\{\s*(\d+)\s*\}\}')
 
 _LABELS = {
     'customer_name': 'Customer name',
@@ -32,6 +33,7 @@ _LABELS = {
     'message': 'Message',
     'location': 'Location',
     'eta': 'Estimated time',
+    'pay_url': 'Payment link',
 }
 
 
@@ -41,6 +43,7 @@ def _vars(*keys):
 
 CATALOG = {
     'payment_paid': {
+        'label': 'Payment received', 'when': 'When a payment is marked as paid',
         'settings_field': 'template_payment_paid', 'default_name': 'payment_confirmation',
         'category': 'UTILITY',
         'body': 'Dear {customer_name}, we have received your payment of ${amount}. '
@@ -49,6 +52,7 @@ CATALOG = {
         'sample_values': {'customer_name': 'Ali', 'amount': '25.00', 'balance': '0.00'},
     },
     'subscription_created': {
+        'label': 'New subscription', 'when': 'When a customer gets a new subscription',
         'settings_field': 'template_subscription_created', 'default_name': 'subscription_created',
         'category': 'UTILITY',
         'body': 'Welcome {customer_name}! Your {plan} subscription is active until {expiry_date}. '
@@ -58,6 +62,7 @@ CATALOG = {
                           'balance': '25.00'},
     },
     'subscription_renewed': {
+        'label': 'Subscription renewed', 'when': 'When a subscription is renewed',
         'settings_field': 'template_subscription_renewed', 'default_name': 'subscription_renewal',
         'category': 'UTILITY',
         'body': 'Dear {customer_name}, your {plan} subscription has been renewed until {expiry_date}. '
@@ -67,6 +72,7 @@ CATALOG = {
                           'balance': '0.00'},
     },
     'payment_reminder': {
+        'label': 'Payment reminder', 'when': 'When you send a reminder from Subscriptions',
         'settings_field': 'template_payment_reminder', 'default_name': 'payment_reminder',
         'category': 'UTILITY',
         'body': 'Dear {customer_name}, this is a friendly reminder that your subscription payment is due. '
@@ -75,6 +81,7 @@ CATALOG = {
         'sample_values': {'customer_name': 'Ali', 'balance': '25.00', 'expiry_date': '2026-12-01'},
     },
     'current_balance': {
+        'label': 'Current balance', 'when': 'When you send a balance from Subscriptions',
         'settings_field': 'template_current_balance', 'default_name': 'current_balance',
         'category': 'UTILITY',
         'body': 'Dear {customer_name}, your current balance is ${balance}. '
@@ -83,6 +90,7 @@ CATALOG = {
         'sample_values': {'customer_name': 'Ali', 'balance': '25.00', 'expiry_date': '2026-12-01'},
     },
     'payment_link': {
+        'label': 'Payment link', 'when': 'When a customer is sent an online payment link',
         # The URL button's {{1}} is filled from the same first send param, so
         # the body must have no variables (see send_whatsapp_message).
         'settings_field': 'template_payment_link', 'default_name': 'payment_link',
@@ -94,6 +102,7 @@ CATALOG = {
         'sample_values': {'pay_token': 'sample-token'},
     },
     'forward_alert': {
+        'label': 'Customer needs help', 'when': 'To your team, when the AI agent hands a chat over',
         # Sent by cs_agent_tools.escalate_to_human with fixed-order params, so
         # the variables may not be reordered.
         'settings_field': 'template_forward_alert', 'default_name': 'customer_reply_alert',
@@ -103,6 +112,7 @@ CATALOG = {
         'sample_values': {'customer': 'Ali (96170123456)', 'message': 'No internet since morning'},
     },
     'forward_keepalive': {
+        'label': 'Daily check-in', 'when': 'To your forwarding number, once a day',
         'settings_field': 'template_forward_keepalive', 'default_name': 'daily_checkin',
         'category': 'UTILITY',
         'body': 'Daily check-in from your customer service system. '
@@ -111,6 +121,7 @@ CATALOG = {
         'sample_values': {},
     },
     'bulk_outage': {
+        'label': 'Outage notice', 'when': 'When you send an outage message to many customers',
         'settings_field': 'template_bulk_outage', 'default_name': 'outage_alert',
         'category': 'UTILITY',
         'body': 'Service notice: {message}. We apologise for the inconvenience.',
@@ -118,6 +129,7 @@ CATALOG = {
         'sample_values': {'message': 'There is an outage in your area, our team is working on it'},
     },
     'bulk_maintenance': {
+        'label': 'Maintenance notice', 'when': 'When you announce maintenance to many customers',
         'settings_field': 'template_bulk_maintenance', 'default_name': 'maintenance_alert',
         'category': 'UTILITY',
         'body': 'Scheduled maintenance in {location}. Estimated time: {eta}. Thank you for your patience.',
@@ -125,6 +137,7 @@ CATALOG = {
         'sample_values': {'location': 'Hamra', 'eta': '2 hours'},
     },
     'bulk_feature': {
+        'label': 'New feature', 'when': 'When you announce something new to many customers',
         'settings_field': 'template_bulk_feature', 'default_name': 'feature_update',
         'category': 'MARKETING',
         'body': 'New from us: {message}. Thank you for being our customer.',
@@ -132,21 +145,93 @@ CATALOG = {
         'sample_values': {'message': 'faster speeds at the same price'},
     },
     'bulk_offer': {
+        'label': 'Special offer', 'when': 'When you send an offer to many customers',
         'settings_field': 'template_bulk_offer', 'default_name': 'special_offer',
         'category': 'MARKETING',
         'body': 'Special offer: {message}. Reply to this message to learn more.',
         'variables': _vars('message'),
         'sample_values': {'message': 'one month free on yearly plans'},
     },
+    'reseller_credit_added': {
+        'label': 'Reseller: credit added', 'when': 'To a reseller, when you add credit to their account',
+        'settings_field': 'template_reseller_credit_added', 'default_name': 'reseller_credit_added',
+        'category': 'UTILITY',
+        'body': 'Hello, ${amount} was added to your reseller account. Your balance is now ${balance}. Thank you!',
+        'variables': _vars('amount', 'balance'),
+        'sample_values': {'amount': '100.00', 'balance': '250.00'},
+    },
+    'reseller_discount_applied': {
+        'label': 'Reseller: discount applied', 'when': 'To a reseller, when you apply a discount',
+        'settings_field': 'template_reseller_discount_applied', 'default_name': 'reseller_discount_applied',
+        'category': 'UTILITY',
+        'body': 'Hello, a discount of ${amount} was applied to your reseller account. '
+                'Your balance is now ${balance}. Thank you!',
+        'variables': _vars('amount', 'balance'),
+        'sample_values': {'amount': '10.00', 'balance': '260.00'},
+    },
+    'reseller_customer_renewed': {
+        'label': 'Reseller: customer renewed', 'when': 'To a reseller, when one of their customers is renewed',
+        'settings_field': 'template_reseller_customer_renewed', 'default_name': 'reseller_customer_renewed',
+        'category': 'UTILITY',
+        'body': 'Hello, the subscription of your customer {customer_name} was renewed. '
+                'Your balance is now ${balance}. Thank you!',
+        'variables': _vars('customer_name', 'balance'),
+        'sample_values': {'customer_name': 'Ali', 'balance': '225.00'},
+    },
+    'reseller_payment_collected': {
+        'label': 'Reseller: payment received', 'when': 'To a reseller, when you collect a payment from them',
+        'settings_field': 'template_reseller_payment_collected', 'default_name': 'reseller_payment_collected',
+        'category': 'UTILITY',
+        'body': 'Hello, we have received your payment of ${amount}. Your balance is now ${balance}. Thank you!',
+        'variables': _vars('amount', 'balance'),
+        'sample_values': {'amount': '50.00', 'balance': '0.00'},
+    },
 }
+
+
+# Texts for the "send by hand" (wa.me) buttons. Unlike Meta templates they are
+# plain text the browser fills in, so a variable may be left out, but each
+# button only fills the variables listed here.
+MANUAL_MESSAGES = {
+    'deeplink_msg_payment': {
+        'label': 'Payment received', 'when': 'The WhatsApp button after you record a payment',
+        'variables': _vars('customer_name', 'amount'),
+        'default': 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!',
+    },
+    'deeplink_msg_renewal': {
+        'label': 'Subscription renewed', 'when': 'The WhatsApp button after you renew a subscription',
+        'variables': _vars('customer_name', 'expiry_date'),
+        'default': 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!',
+    },
+    'deeplink_msg_payment_reminder': {
+        'label': 'Payment reminder', 'when': 'The reminder button in Subscriptions',
+        'variables': _vars('customer_name', 'balance', 'expiry_date'),
+        'default': 'Dear {customer_name}, this is a friendly reminder that your subscription payment is due. '
+                   'Balance: ${balance}. Thank you!',
+    },
+    'deeplink_msg_current_balance': {
+        'label': 'Current balance', 'when': 'The balance button in Subscriptions',
+        'variables': _vars('customer_name', 'balance', 'expiry_date'),
+        'default': 'Dear {customer_name}, your current balance is ${balance}. '
+                   'Expiry date: {expiry_date}. Thank you!',
+    },
+    'deeplink_msg_payment_link': {
+        'label': 'Payment link', 'when': 'The WhatsApp button when you send a payment link',
+        'variables': _vars('customer_name', 'pay_url'), 'required': ['pay_url'],
+        'default': 'Hi {customer_name}, here is your payment link: {pay_url}',
+    },
+}
+MANUAL_MAX = 1024
 
 
 def placeholders(text):
     return _PLACEHOLDER.findall(text or '')
 
 
-def validate_item(key, header, body, footer, buttons):
-    """Plain-language problems with an edited template; [] when it can be submitted."""
+def validate_item(key, header, body, footer, buttons, optional=()):
+    """Plain-language problems with an edited template; [] when it can be submitted.
+    `optional`: variables the tenant's own template already leaves out, so an
+    edit of it doesn't have to add them."""
     entry = CATALOG.get(key)
     if entry is None:
         return ['Unknown standard template "{}".'.format(key)]
@@ -156,8 +241,10 @@ def validate_item(key, header, body, footer, buttons):
     found = placeholders(body)
     if not body.strip():
         errors.append('Body cannot be empty.')
+    if any('{{' in t or '}}' in t for t in (body, header or '', footer or '')):
+        errors.append('Use the named variables instead of {{1}}-style numbers.')
     for k in required:
-        if k not in found:
+        if k not in found and k not in optional:
             errors.append('Missing variable {%s}.' % k)
     for k in sorted(set(found)):
         if k not in required:
@@ -222,12 +309,106 @@ def to_meta_components(key, header, body, footer, buttons, *, base_url):
     return components, order
 
 
+def from_components(key, components, param_map):
+    """A template's Meta components as editable wording with named variables.
+
+    A template the tenant made themselves has no param_map: its {{1}}..{{n}}
+    are filled in the platform's fixed order, which is the catalog's variable
+    order. `unsupported` lists, in plain words, the parts this wording can't
+    carry (media header, extra buttons)."""
+    entry = CATALOG[key]
+    names = param_map if isinstance(param_map, list) else [v['key'] for v in entry['variables']]
+
+    def name(match):
+        n = int(match.group(1))
+        return '{%s}' % names[n - 1] if 1 <= n <= len(names) else match.group(0)
+
+    out = {'header': '', 'body': '', 'footer': '',
+           'buttons': [{'type': b['type'], 'text': b['text']} for b in entry.get('buttons', [])]}
+    unsupported = []
+    for comp in components or []:
+        if not isinstance(comp, dict):
+            continue
+        ctype = str(comp.get('type') or '').upper()
+        text = comp.get('text') or ''
+        if ctype == 'HEADER':
+            fmt = str(comp.get('format') or 'TEXT').upper()
+            if fmt != 'TEXT':
+                unsupported.append('the {} at the top'.format(
+                    {'IMAGE': 'picture', 'VIDEO': 'video', 'DOCUMENT': 'document'}.get(fmt, fmt.lower())))
+            elif _META_VARIABLE.search(text):
+                unsupported.append('the header, because it holds a variable')
+            else:
+                out['header'] = text
+        elif ctype == 'BODY':
+            out['body'] = _META_VARIABLE.sub(name, text)
+        elif ctype == 'FOOTER':
+            out['footer'] = text
+        elif ctype == 'BUTTONS':
+            extra = 0
+            url_slots = [i for i, b in enumerate(out['buttons']) if b['type'] == 'URL']
+            for btn in comp.get('buttons') or []:
+                if (url_slots and str(btn.get('type') or '').upper() == 'URL'
+                        and _META_VARIABLE.search(btn.get('url') or '')):
+                    out['buttons'][url_slots.pop(0)]['text'] = btn.get('text') or ''
+                else:
+                    extra += 1
+            if extra:
+                unsupported.append('its button' if extra == 1 else 'its {} buttons'.format(extra))
+    out['unsupported'] = unsupported
+    return out
+
+
+def validate_manual(field, text):
+    """Plain-language problems with a "send by hand" text; [] when it is fine."""
+    entry = MANUAL_MESSAGES[field]
+    allowed = [v['key'] for v in entry['variables']]
+    found = placeholders(text)
+    errors = []
+    if not (text or '').strip():
+        errors.append('The message cannot be empty.')
+    for k in entry.get('required', []):
+        if k not in found:
+            errors.append('Missing variable {%s}.' % k)
+    for k in sorted(set(found)):
+        if k not in allowed:
+            errors.append('Unknown variable {%s} -- this message can only use: %s.'
+                          % (k, ', '.join('{%s}' % a for a in allowed)))
+        elif found.count(k) > 1:
+            errors.append('{%s} is used more than once.' % k)
+    if len(text or '') > MANUAL_MAX:
+        errors.append('The message is too long ({} characters, max {}).'.format(len(text), MANUAL_MAX))
+    return errors
+
+
+# Meta's rejection codes (message_template_status_update webhook reference).
+_REJECTION_REASONS = {
+    'ABUSIVE_CONTENT': 'Meta says the text breaks its content policy.',
+    'PROMOTIONAL': 'Meta says the text breaks its content policy.',
+    'SCAM': 'Meta says the text breaks its content policy.',
+    'INCORRECT_CATEGORY': "Meta says the text doesn't fit this type of message. "
+                          "Keep it about the customer's account, without offers.",
+    'TAG_CONTENT_MISMATCH': "Meta says the text doesn't fit this type of message. "
+                            "Keep it about the customer's account, without offers.",
+    'INVALID_FORMAT': 'Meta says the format is wrong. Check that there are words between the variables.',
+}
+
+
+def plain_reason(reason):
+    """Meta's rejection code in plain words; its own sentences pass through."""
+    if not reason or reason == 'NONE':
+        return None
+    return _REJECTION_REASONS.get(reason, reason)
+
+
 def catalog_view():
     """Catalog as sent to the editor (no server-only fields)."""
     out = []
     for key, entry in CATALOG.items():
         out.append({
             'key': key,
+            'label': entry['label'],
+            'when': entry['when'],
             'name': entry['default_name'],
             'settings_field': entry['settings_field'],
             'category': entry['category'],
