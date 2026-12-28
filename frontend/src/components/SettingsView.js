@@ -32,7 +32,8 @@ import { useAppContext } from '../context/AppContext.js';
 import ExpenseCategoryManager from './ExpenseCategoryManager.js';
 import UserManagement from './UserManagement.js';
 import SectorManager from './SectorManager.js';
-import WhatsAppTemplatesManager from './WhatsAppTemplatesManager.js';
+import MessageTemplates from './MessageTemplates.js';
+import { waSettingsPayload, mergeWaMessageFields } from '../utils/waSettingsForm';
 import WhatsAppConnectCard from './WhatsAppConnectCard.js';
 import LicenseTab from './LicenseTab.js';
 import AIConnectorCard from './AIConnectorCard';
@@ -42,12 +43,32 @@ import { describeStaleConnectors } from './connectorFiles';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL ?? (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:5000');
 
+// Which Meta template each automatic message uses: [settings field, label, help].
+const WA_TEMPLATE_PICKERS = [
+    ['template_payment_paid', 'Payment Received Template', 'Triggered when a payment is marked as paid'],
+    ['template_subscription_created', 'New Subscription Template', 'Triggered when a customer gets a new subscription'],
+    ['template_subscription_renewed', 'Subscription Renewed Template', 'Triggered when subscription is renewed'],
+    ['template_payment_reminder', 'Payment Reminder Template', 'For future manual or scheduled reminders'],
+    ['template_current_balance', 'Current Balance Template', 'For balance & expiry reminders'],
+    ['template_payment_link', 'Payment Link Template', 'Triggered when a customer is sent a payment link'],
+    ['template_forward_alert', 'Customer Needs Help Template', 'Sent to your forwarding number when the AI agent hands a chat to your team'],
+    ['template_bulk_outage', 'Outage Template'],
+    ['template_bulk_maintenance', 'Maintenance Template'],
+    ['template_bulk_feature', 'Feature Template'],
+    ['template_bulk_offer', 'Offer Template'],
+    ['template_reseller_credit_added', 'Reseller Credit Added Template'],
+    ['template_reseller_discount_applied', 'Reseller Discount Template'],
+    ['template_reseller_customer_renewed', 'Reseller Customer Renewed Template'],
+    ['template_reseller_payment_collected', 'Reseller Payment Received Template'],
+];
+
 // Default WhatsApp settings (outside component to avoid stale closures)
 const DEFAULT_WA = {
     enabled: false, mode: 'deeplink',
     phone_number_id: '', business_account_id: '', app_id: '',
     app_secret: '', access_token: '', api_version: 'v19.0',
     template_payment_paid: 'payment_confirmation',
+    template_subscription_created: 'subscription_created',
     template_subscription_renewed: 'subscription_renewal',
     template_payment_reminder: 'payment_reminder',
     template_current_balance: 'current_balance',
@@ -56,6 +77,11 @@ const DEFAULT_WA = {
     template_bulk_maintenance: 'maintenance_alert',
     template_bulk_feature: 'feature_update',
     template_bulk_offer: 'special_offer',
+    template_payment_link: 'payment_link',
+    template_reseller_credit_added: 'reseller_credit_added',
+    template_reseller_discount_applied: 'reseller_discount_applied',
+    template_reseller_customer_renewed: 'reseller_customer_renewed',
+    template_reseller_payment_collected: 'reseller_payment_collected',
     template_forward_keepalive: 'daily_checkin',
     last_forwarding_keepalive_sent_at: null,
     template_language: 'en',
@@ -203,7 +229,7 @@ const SettingsView = ({ businessSettings, setBusinessSettings, setSnackbar, init
     const SETTINGS_TABS = [
         { key: 'business', label: 'Business Details', icon: <BusinessIcon sx={{ fontSize: 18 }} /> },
         { key: 'wa-notifications', label: 'WhatsApp Notifications', icon: <WhatsAppIcon sx={{ fontSize: 18 }} />, module: 'whatsapp' },
-        { key: 'wa-templates', label: 'WhatsApp Templates', icon: <WhatsAppIcon sx={{ fontSize: 18 }} />, module: 'whatsapp' },
+        { key: 'wa-templates', label: 'Message Templates', icon: <WhatsAppIcon sx={{ fontSize: 18 }} />, module: 'whatsapp' },
         { key: 'whish', label: 'Whish Payments', icon: <PaymentsIcon sx={{ fontSize: 18 }} />, module: 'whish_payments' },
         { key: 'ai-connector', label: 'AI Connector', icon: <SmartToyIcon sx={{ fontSize: 18 }} />, module: 'ai_connector' },
         { key: 'expense-categories', label: 'Expense Categories', icon: <MessageIcon sx={{ fontSize: 18 }} /> },
@@ -569,6 +595,8 @@ Read-Host -Prompt "Press Enter to exit"
 
     // ── WhatsApp state ────────────────────────────────────────────────────────
     const [waForm, setWaForm] = useState(DEFAULT_WA);
+    // Last values from the server: see utils/waSettingsForm.js.
+    const waLoaded = useRef({});
     const [waLoading, setWaLoading] = useState(false);
     const [waFetching, setWaFetching] = useState(true);
     const [showSecret, setShowSecret] = useState(false);
@@ -603,7 +631,10 @@ Read-Host -Prompt "Press Enter to exit"
         if (!silent) setWaFetching(true);
         try {
             const res = await apiService.fetchWhatsAppSettings();
-            if (res.data?.settings) setWaForm(prev => ({ ...DEFAULT_WA, ...res.data.settings }));
+            if (res.data?.settings) {
+                setWaForm({ ...DEFAULT_WA, ...res.data.settings });
+                waLoaded.current = res.data.settings;
+            }
             setWaWebhookUrl(res.data?.webhook_url || '');
             setWaConnection(res.data?.connection || null);
         } catch (e) {
@@ -616,10 +647,32 @@ Read-Host -Prompt "Press Enter to exit"
 
     useEffect(() => { fetchWASettings(); }, [fetchWASettings]);
 
+    // The Message Templates tab changed a message: take that over here
+    // without losing other unsaved edits in the form.
+    const refreshWaMessageFields = useCallback(async () => {
+        try {
+            const fresh = (await apiService.fetchWhatsAppSettings()).data?.settings;
+            if (!fresh) return;
+            const loaded = waLoaded.current;
+            setWaForm(form => mergeWaMessageFields(form, loaded, fresh));
+            waLoaded.current = fresh;
+        } catch (e) {
+            console.error('Failed to refresh WhatsApp settings', e);
+        }
+    }, [apiService]);
+
+    const saveWaForm = async () => {
+        const res = await apiService.saveWhatsAppSettings(waSettingsPayload(waForm, waLoaded.current));
+        if (res?.data?.settings) {
+            waLoaded.current = res.data.settings;
+            setWaForm({ ...DEFAULT_WA, ...res.data.settings });
+        }
+    };
+
     const handleWASave = async () => {
         setWaLoading(true);
         try {
-            await apiService.saveWhatsAppSettings(waForm);
+            await saveWaForm();
             setSnackbar({ open: true, message: 'WhatsApp settings saved!', severity: 'success' });
             setWaCredsEditing(false);
         } catch (err) {
@@ -635,7 +688,7 @@ Read-Host -Prompt "Press Enter to exit"
     const handleLinkWaba = async () => {
         setLinkingWaba(true);
         try {
-            await apiService.saveWhatsAppSettings(waForm);
+            await saveWaForm();
             const res = await apiService.subscribeWaba();
             setSnackbar({ open: true, message: res?.data?.message || 'Successfully linked Webhook to Meta Account!', severity: 'success' });
         } catch (err) {
@@ -986,39 +1039,14 @@ Read-Host -Prompt "Press Enter to exit"
                                 </Box>
                             </Section>
 
-                            {/* Deep Link Message Templates */}
+                            {/* Deep-link texts are edited in the Message Templates tab */}
                             <Collapse in={waForm.mode === 'deeplink'}>
-                                <Section icon={<MessageIcon />} title="Message Templates — Deep Link" subtitle="Use {customer_name}, {amount}, {balance}, {expiry_date} as placeholders" color="#25D366">
-                                    <Grid container spacing={2}>
-                                        <Grid item xs={12}>
-                                            <TextField fullWidth multiline rows={3} label="Payment Received Message"
-                                                {...waField('deeplink_msg_payment')}
-                                                helperText="Placeholders: {customer_name}, {amount}"
-                                                sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                        </Grid>
-                                        <Grid item xs={12}>
-                                            <TextField fullWidth multiline rows={3} label="Subscription Renewed Message"
-                                                {...waField('deeplink_msg_renewal')}
-                                                helperText="Placeholders: {customer_name}, {expiry_date}"
-                                                sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                        </Grid>
-                                        <Grid item xs={12}>
-                                            <TextField fullWidth multiline rows={3} label="Payment Reminder Message"
-                                                {...waField('deeplink_msg_payment_reminder')}
-                                                helperText="Sent from the Subscriptions page reminder dialog. Placeholders: {customer_name}, {balance}, {expiry_date}"
-                                                sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                        </Grid>
-                                        <Grid item xs={12}>
-                                            <TextField fullWidth multiline rows={3} label="Current Balance Message"
-                                                {...waField('deeplink_msg_current_balance')}
-                                                helperText="Sent from the Subscriptions page reminder dialog. Placeholders: {customer_name}, {balance}, {expiry_date}"
-                                                sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                        </Grid>
-                                    </Grid>
-                                    <Alert severity="success" sx={{ mt: 2, borderRadius: '12px' }}>
-                                        <strong>Preview:</strong> {waForm.deeplink_msg_payment.replace('{customer_name}', 'John Doe').replace('{amount}', '50.00')}
-                                    </Alert>
-                                </Section>
+                                <Section icon={<MessageIcon />} title="Message wording" subtitle="The text that opens in WhatsApp for you to send" color="#25D366"
+                                    action={(
+                                        <Button variant="outlined" onClick={() => setTab('wa-templates')} sx={{ textTransform: 'none', fontWeight: 600, borderRadius: '10px' }}>
+                                            Edit the messages
+                                        </Button>
+                                    )} />
                             </Collapse>
 
                             {/* Meta API Settings: manual configuration only (own Meta app) */}
@@ -1124,7 +1152,7 @@ Read-Host -Prompt "Press Enter to exit"
                                             1. Go to <strong>developers.facebook.com</strong> → Create App → Business type<br />
                                             2. Add <strong>WhatsApp</strong> product → Get Phone Number ID + WABA ID<br />
                                             3. Create a <strong>System User</strong> in Business Settings → Generate a token with both <strong>whatsapp_business_messaging</strong> and <strong>whatsapp_business_management</strong> permissions (the second is required to create/edit/delete templates from this app)<br />
-                                            4. Create and manage your message templates directly in the <strong>WhatsApp Templates</strong> tab above — no need to go to Meta Business Manager for template creation or approval status anymore, only to obtain your account/App ID/credentials<br />
+                                            4. Create and manage your message templates directly in the <strong>Message Templates</strong> tab above — no need to go to Meta Business Manager for template creation or approval status anymore, only to obtain your account/App ID/credentials<br />
                                             5. Paste credentials above and save<br />
                                             6. For real-time approval-status updates, enable <strong>message_template_status_update</strong> as a subscribed webhook field in your Meta App Dashboard (App configuration on Meta's side — this app's UI can't set it for you)
                                         </Typography>
@@ -1147,140 +1175,25 @@ Read-Host -Prompt "Press Enter to exit"
                                     <Divider sx={{ my: 3 }} />
                                     <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 2 }}>Approved Template Names</Typography>
                                     <Alert severity="info" sx={{ mb: 2, borderRadius: '12px' }}>
-                                        Pick from your templates approved via the <strong>WhatsApp Templates</strong> tab above (use its Refresh button to pull in anything approved directly in Meta), or type a template name directly if you haven't synced yet.
+                                        To change the words of a message, use the <strong>Message Templates</strong> tab above; it fills in these names for you. Change a name here only to use another template you already have in Meta.
                                     </Alert>
                                     <Grid container spacing={2}>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_payment_paid}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_payment_paid: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_payment_paid: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Payment Received Template"
-                                                        helperText="Triggered when a payment is marked as paid"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_subscription_renewed}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_subscription_renewed: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_subscription_renewed: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Subscription Renewed Template"
-                                                        helperText="Triggered when subscription is renewed"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_payment_reminder}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_payment_reminder: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_payment_reminder: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Payment Reminder Template"
-                                                        helperText="For future manual or scheduled reminders"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_current_balance}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_current_balance: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_current_balance: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Current Balance Template"
-                                                        helperText="For balance & expiry reminders"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_forward_alert}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_forward_alert: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_forward_alert: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Forwarding Alert Template (unused)"
-                                                        helperText="Not sent by the current forwarding flow (see Daily Keep-Alive Template below) — kept only in case you revert to template-only alerts"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_bulk_outage}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_bulk_outage: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_bulk_outage: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Outage Template"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_bulk_maintenance}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_bulk_maintenance: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_bulk_maintenance: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Maintenance Template"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_bulk_feature}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_bulk_feature: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_bulk_feature: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Feature Template"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
-                                        <Grid item xs={12} md={3}>
-                                            <Autocomplete
-                                                freeSolo
-                                                fullWidth
-                                                options={approvedTemplates.map(t => t.name)}
-                                                value={waForm.template_bulk_offer}
-                                                onChange={(_, newValue) => setWaForm(f => ({ ...f, template_bulk_offer: newValue || '' }))}
-                                                onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, template_bulk_offer: newInputValue }))}
-                                                renderInput={(params) => (
-                                                    <TextField {...params} fullWidth label="Offer Template"
-                                                        sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
-                                                )}
-                                            />
-                                        </Grid>
+                                        {WA_TEMPLATE_PICKERS.map(([field, label, helperText]) => (
+                                            <Grid item xs={12} sm={6} md={3} key={field}>
+                                                <Autocomplete
+                                                    freeSolo
+                                                    fullWidth
+                                                    options={approvedTemplates.map(t => t.name)}
+                                                    value={waForm[field]}
+                                                    onChange={(_, newValue) => setWaForm(f => ({ ...f, [field]: newValue || '' }))}
+                                                    onInputChange={(_, newInputValue) => setWaForm(f => ({ ...f, [field]: newInputValue }))}
+                                                    renderInput={(params) => (
+                                                        <TextField {...params} fullWidth label={label} helperText={helperText}
+                                                            sx={{ '& .MuiOutlinedInput-root': { borderRadius: '12px' } }} />
+                                                    )}
+                                                />
+                                            </Grid>
+                                        ))}
                                     </Grid>
 
                                     <Divider sx={{ my: 3 }} />
@@ -1339,8 +1252,8 @@ Read-Host -Prompt "Press Enter to exit"
                 </Box>
             )}
 
-            {/* ── Tab 2: WhatsApp Templates ── */}
-            {activeTab === 'wa-templates' && <WhatsAppTemplatesManager />}
+            {/* ── Tab 2: Message Templates ── */}
+            {activeTab === 'wa-templates' && <MessageTemplates onChanged={refreshWaMessageFields} />}
 
             {/* ── Tab 3: Whish Payments (tenant-facing customer payments) ── */}
             {activeTab === 'whish' && (

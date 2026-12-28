@@ -38,7 +38,8 @@ const toItem = (t) => ({
     buttonVariables: Array.isArray(t.button_variables) ? t.button_variables : [],
     fixed_order: Boolean(t.fixed_order),
     existing: t.existing || null,
-    selected: true,
+    // Not every business has resellers; the rest is what most need.
+    selected: !String(t.key).startsWith('reseller_'),
     use_existing: Boolean(t.existing),
 });
 
@@ -289,7 +290,7 @@ const StandardTemplatesDialog = ({ open, onClose, onSubmitted }) => {
                 )}
                 {results && (
                     <Alert severity={failCount ? 'warning' : 'success'} sx={{ mb: 2, borderRadius: '12px' }}>
-                        {okCount} submitted{failCount ? `, ${failCount} not submitted. Fix them below and submit again.` : '. Meta reviews them, and the status shows in the WhatsApp Templates tab.'}
+                        {okCount} submitted{failCount ? `, ${failCount} not submitted. Fix them below and submit again.` : '. Each one is used as soon as Meta approves it. The status shows in the Message Templates tab.'}
                     </Alert>
                 )}
                 {submitError && <Alert severity="error" sx={{ mb: 2, borderRadius: '12px' }}>{submitError}</Alert>}

@@ -48,6 +48,8 @@ export function validateItem(item) {
         return { errors, counts: {} };
     }
     const required = (item.variables || []).map(v => v.key);
+    // The tenant's own template may already leave some variables out.
+    const optional = (item.variables || []).filter(v => v.required === false).map(v => v.key);
     const body = item.body || '';
     const found = placeholdersIn(body);
     const counts = countPlaceholders(body);
@@ -61,7 +63,7 @@ export function validateItem(item) {
 
     if (!body.trim()) errors.push('Body text is required');
     required.forEach(k => {
-        if (!counts[k]) errors.push(`Missing variable ${placeholder(k)}`);
+        if (!counts[k] && !optional.includes(k)) errors.push(`Missing variable ${placeholder(k)}`);
     });
     Object.keys(counts).forEach(k => {
         if (!required.includes(k)) {
@@ -98,6 +100,43 @@ export function validateItem(item) {
     });
 
     return { errors, counts };
+}
+
+// "Send by hand" texts (wa_standard_templates.validate_manual).
+export function validateManualText(text, variables) {
+    const errors = [];
+    const counts = countPlaceholders(text);
+    const allowed = variables.map(v => v.key);
+    if (!String(text || '').trim()) errors.push('The message cannot be empty');
+    variables.filter(v => v.required && !counts[v.key]).forEach(v => errors.push(`Missing variable ${placeholder(v.key)}`));
+    Object.keys(counts).forEach(k => {
+        if (!allowed.includes(k)) errors.push(`Unknown variable ${placeholder(k)}: this message can only use ${allowed.map(placeholder).join(', ')}`);
+        else if (counts[k] > 1) errors.push(`Variable ${placeholder(k)} can appear only once`);
+    });
+    oddTokens(text).forEach(t => errors.push(`Unknown variable ${t}`));
+    if (String(text || '').length > LIMITS.body) errors.push(`The message is longer than ${LIMITS.body} characters`);
+    return { errors, counts };
+}
+
+// Text split into plain parts and variables, for showing variables by name.
+export function splitVariables(text) {
+    const out = [];
+    let last = 0;
+    for (const m of String(text || '').matchAll(PLACEHOLDER)) {
+        if (m.index > last) out.push({ text: text.slice(last, m.index) });
+        out.push({ variable: m[1] });
+        last = m.index + m[0].length;
+    }
+    if (last < String(text || '').length) out.push({ text: text.slice(last) });
+    return out;
+}
+
+// True when the words (variables aside) are mostly Arabic script.
+export function looksArabic(text) {
+    const words = String(text || '').replace(PLACEHOLDER, ' ');
+    const arabic = (words.match(/[\u0600-\u06ff\u0750-\u077f]/g) || []).length;
+    const latin = (words.match(/[a-z]/gi) || []).length;
+    return arabic > latin;
 }
 
 // Insert `{key}` into `text` at [start, end), returning the new text and the
