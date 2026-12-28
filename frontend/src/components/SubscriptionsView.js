@@ -72,6 +72,7 @@ import {
 import { useAppContext } from '../context/AppContext.js';
 import { useNavigation } from '../context/NavigationContext';
 import { customerStatus as getCustomerStatus } from '../utils/customerStatus';
+import { fillMessage } from '../utils/fillMessage';
 import StatusDot from './ui/StatusDot';
 import PlanTag from './ui/PlanTag';
 import DaysLeftBadge from './ui/DaysLeftBadge';
@@ -955,9 +956,9 @@ const SubscriptionsView = ({
                 || (customers || []).find(c => c.id === (payment.customer_id ?? expandedCustomerId)) || {};
             const phone = (customer.phone || '').replace(/\D/g, '');
             if (waSettings.enabled && waSettings.mode === 'deeplink' && phone) {
-                const msg = (waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!')
-                    .replace('{customer_name}', customer.name || '')
-                    .replace('{amount}', amountCollected.toFixed(2));
+                const msg = fillMessage(waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!', {
+                    ...customer.message_fields, customer_name: customer.name || '', amount: amountCollected.toFixed(2),
+                });
                 const waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
                 try {
                     window.open(waUrl, '_blank', 'noopener,noreferrer');
@@ -1010,9 +1011,9 @@ const SubscriptionsView = ({
     const openPaymentWhatsApp = (customer, amount, message) => {
         const phone = (customer?.phone || '').replace(/\D/g, '');
         if (!(waSettings.enabled && waSettings.mode === 'deeplink' && phone)) return false;
-        const msg = (waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!')
-            .replace('{customer_name}', customer.name || '')
-            .replace('{amount}', amount.toFixed(2));
+        const msg = fillMessage(waSettings.deeplink_msg_payment || 'Dear {customer_name}, your payment of ${amount} has been received. Thank you!', {
+            ...customer.message_fields, customer_name: customer.name || '', amount: amount.toFixed(2),
+        });
         const waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
         try { window.open(waUrl, '_blank', 'noopener,noreferrer'); } catch (e) { /* popup blocked: snackbar link below */ }
         setSnackbar({
@@ -1087,9 +1088,9 @@ const SubscriptionsView = ({
                     const phone = (customer?.phone || '').replace(/\D/g, '');
                     const newExpiry = response?.data?.new_expiry_date || '';
                     if (phone) {
-                        const msg = (waSettings.deeplink_msg_renewal || 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!')
-                            .replace('{customer_name}', customer?.name || '')
-                            .replace('{expiry_date}', newExpiry);
+                        const msg = fillMessage(waSettings.deeplink_msg_renewal || 'Dear {customer_name}, your subscription has been renewed until {expiry_date}. Thank you!', {
+                            ...customer?.message_fields, customer_name: customer?.name || '', expiry_date: newExpiry,
+                        });
                         const waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
 
                         try {
@@ -1156,10 +1157,10 @@ const SubscriptionsView = ({
                         ? (waSettings.deeplink_msg_current_balance || 'Dear {customer_name}, your current balance is ${balance}. Expiry date: {expiry_date}. Thank you!')
                         // eslint-disable-next-line no-template-curly-in-string
                         : (waSettings.deeplink_msg_payment_reminder || 'Dear {customer_name}, this is a friendly reminder that your subscription payment is due. Balance: ${balance}. Thank you!');
-                    const msg = template
-                        .replaceAll('{customer_name}', cust.name || '')
-                        .replaceAll('{balance}', parseFloat(cust.balance || 0).toFixed(2))
-                        .replaceAll('{expiry_date}', cust.subscription_expiry_date || 'N/A');
+                    const msg = fillMessage(template, {
+                        ...cust.message_fields, customer_name: cust.name || '',
+                        balance: parseFloat(cust.balance || 0).toFixed(2), expiry_date: cust.subscription_expiry_date || '',
+                    });
                     const waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
                     try {
                         window.open(waUrl, '_blank', 'noopener,noreferrer');

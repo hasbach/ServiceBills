@@ -330,6 +330,11 @@ const rawApiService = {
     disconnectWa: (payload = {}) => api.post('/whatsapp/connect/disconnect', { confirm: true, ...payload }),
     getStandardTemplates: () => api.get('/whatsapp/standard-templates'),
     submitStandardTemplates: (payload) => api.post('/whatsapp/standard-templates/submit', payload),
+    // Message Templates editor (wa_messages.py)
+    fetchWaMessages: () => api.get('/whatsapp/messages'),
+    submitWaMessage: (key, payload) => api.post(`/whatsapp/messages/${key}`, payload),
+    discardWaMessage: (key) => api.post(`/whatsapp/messages/${key}/discard`),
+    saveWaManualMessage: (field, text) => api.put(`/whatsapp/messages/manual/${field}`, { text }),
     tenantWhishSettings: () => api.get('/tenant-whish-settings'),
     saveTenantWhishSettings: (payload) => api.post('/tenant-whish-settings', payload),
     getPublicPayLink: () => api.get('/tenant/whish/public-pay-link'),

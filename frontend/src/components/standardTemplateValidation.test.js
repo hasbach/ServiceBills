@@ -1,4 +1,7 @@
-import { validateItem, insertAt, countPlaceholders } from './standardTemplateValidation';
+import {
+    validateItem, validateManualText, insertAt, insertVariable, removeVariableBefore, hasBrokenVariable, toLabels, toKeys,
+    countPlaceholders,
+} from './standardTemplateValidation';
 
 const base = {
     key: 'payment_paid',
@@ -73,4 +76,36 @@ test('meta numeric placeholders are rejected', () => {
 test('insertAt puts the placeholder at the caret', () => {
     expect(insertAt('Hello world', 6, 6, 'customer_name')).toEqual({ text: 'Hello {customer_name}world', caret: 21 });
     expect(insertAt('Hi', undefined, undefined, 'amount').text).toBe('Hi{amount}');
+});
+
+test('variables side by side need words between them', () => {
+    expect(validateItem({ ...base, body: 'Hi {customer_name} {amount}, {balance}.' }).errors)
+        .toEqual(['Put some words between {customer_name} and {amount}']);
+});
+
+test('a business detail that is not filled in is refused', () => {
+    const variables = [{ key: 'business_email', label: 'Business email', required: false, available: false, group: 'business' }];
+    const wanted = '{business_email} is empty in your Business Details. Fill it in there first';
+    expect(validateManualText('Mail {business_email}.', variables).errors).toEqual([wanted]);
+    expect(validateItem({ ...base, body: `${base.body} Mail {business_email}.`, variables: [...base.variables, ...variables] }).errors).toEqual([wanted]);
+});
+
+test('variables read by name and are stored by key', () => {
+    const variables = [{ key: 'customer_name', label: 'Customer name' }];
+    expect(toLabels('Hi {customer_name}, {foo}', variables)).toBe('Hi {Customer name}, {foo}');
+    expect(toKeys('Hi { customer NAME}, {customer_name}, {Foo}', variables)).toBe('Hi {customer_name}, {customer_name}, {Foo}');
+});
+
+test('insertVariable keeps a space around words, not after a currency sign', () => {
+    expect(insertVariable('Thank you!', 10, 10, 'Plan')).toEqual({ text: 'Thank you! {Plan}', caret: 17 });
+    expect(insertVariable('Pay $ now', 5, 5, 'Amount').text).toBe('Pay ${Amount} now');
+    expect(insertVariable('Hello world', 6, 6, 'Plan')).toEqual({ text: 'Hello {Plan} world', caret: 12 });
+    expect(insertVariable('شكرا', undefined, undefined, 'Plan').text).toBe('شكرا {Plan}');
+});
+
+test('a half-deleted variable is noticed', () => {
+    expect(removeVariableBefore('Hi {Plan} ok', 9)).toEqual({ text: 'Hi  ok', caret: 3 });
+    expect(removeVariableBefore('Hi {Plan} ok', 10)).toBeNull();
+    expect(hasBrokenVariable('Hi {Plan ok')).toBe(true);
+    expect(hasBrokenVariable('Hi {Plan} ok')).toBe(false);
 });
