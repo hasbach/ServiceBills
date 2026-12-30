@@ -176,6 +176,7 @@ import mikrotik
 import vsol_olt
 import upstream_portal
 import upstream_portal_krypton
+import upstream_costs
 import fx
 from itsdangerous import URLSafeTimedSerializer, BadData
 
@@ -420,6 +421,60 @@ class UpstreamProviderPayment(db.Model):
             'description': self.description,
             'paid_via': self.paid_via or 'cash'
         }
+
+class UpstreamRead(db.Model):
+    """The last read of one upstream portal's whole subscriber list (one row per
+    provider). The subscribers themselves are UpstreamSubscriber rows, replaced
+    together on every good read; a failed read only sets status/last_error and
+    leaves the last good one in place. Written only by upstream_costs.py."""
+    id = db.Column(db.Integer, primary_key=True)
+    tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
+    upstream_provider_id = db.Column(db.Integer, db.ForeignKey('upstream_provider.id'), nullable=False, unique=True)
+    status = db.Column(db.String(10), nullable=False, default='never')  # never | running | ok | failed
+    started_at = db.Column(db.DateTime, nullable=True)
+    read_at = db.Column(db.DateTime, nullable=True)  # last GOOD read
+    last_error = db.Column(db.String(30), nullable=True)  # reason code of the last attempt, if it failed
+    complete = db.Column(db.Boolean, nullable=False, default=False)  # the list was read to its end
+    headers = db.Column(db.JSON, nullable=True)  # the page's column headings, for the owner to pick from
+    prices = db.Column(db.JSON, nullable=True)  # {plan: [amount, currency]} from the portal's own plan list
+    # Headings the owner picked. NULL = find them automatically.
+    plan_column = db.Column(db.String(100), nullable=True)
+    cost_column = db.Column(db.String(100), nullable=True)
+    # Headings the last good read really used.
+    plan_column_used = db.Column(db.String(100), nullable=True)
+    cost_column_used = db.Column(db.String(100), nullable=True)
+
+
+class UpstreamSubscriber(db.Model):
+    """One subscriber as the upstream portal listed it on the last good read.
+    No name, phone or address is kept -- only what the cost summary needs."""
+    id = db.Column(db.Integer, primary_key=True)
+    tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
+    upstream_provider_id = db.Column(db.Integer, db.ForeignKey('upstream_provider.id'), nullable=False)
+    username = db.Column(db.String(150), nullable=False)
+    plan_name = db.Column(db.String(200), nullable=True)
+    status = db.Column(db.String(20), nullable=True)
+    expiry = db.Column(db.DateTime, nullable=True)  # as the portal shows it, in the portal's own local time
+    cost = db.Column(db.Numeric(18, 4, asdecimal=False), nullable=True)
+    currency = db.Column(db.String(3), nullable=True)  # NULL = the portal shows a bare number
+
+    __table_args__ = (
+        db.UniqueConstraint('upstream_provider_id', 'username', name='uq_upstream_subscriber'),
+    )
+
+
+class UpstreamPlanLink(db.Model):
+    """Which of an upstream's own plans a ServiceBills plan is sold on there."""
+    id = db.Column(db.Integer, primary_key=True)
+    tenant_id = db.Column(db.Integer, db.ForeignKey('tenant.id'), nullable=False, index=True)
+    upstream_provider_id = db.Column(db.Integer, db.ForeignKey('upstream_provider.id'), nullable=False)
+    subscription_plan_id = db.Column(db.Integer, db.ForeignKey('subscription_plan.id'), nullable=False, index=True)
+    upstream_plan_name = db.Column(db.String(200), nullable=False)
+
+    __table_args__ = (
+        db.UniqueConstraint('upstream_provider_id', 'subscription_plan_id', name='uq_upstream_plan_link'),
+    )
+
 
 class NetworkDevice(db.Model):
     """A network device the tenant owns: the single row for one physical box,
@@ -2671,6 +2726,7 @@ TENANT_OWNED_MODELS = (
     CustomerPaymentLink, CustomerWhishPaymentAttempt, NetworkNode,
     WhatsAppConversation, WhatsAppMessage, BalanceLog, AuditLog, WhatsAppConnectionEvent,
     McpGrant, McpRotatedRefresh, McpToolCall,
+    UpstreamRead, UpstreamSubscriber, UpstreamPlanLink,
 )
 
 from sqlalchemy import event as _sa_event
@@ -4910,6 +4966,8 @@ _TENANT_DELETE_ORDER = [
     # to mcp_grant), so they go first: rotated refresh hashes, tool calls,
     # then grants.
     McpRotatedRefresh, McpToolCall, McpGrant,
+    # FKs to upstream_provider and subscription_plan.
+    UpstreamPlanLink, UpstreamSubscriber, UpstreamRead,
     # First: it holds FKs to customer, network_device, user and
     # network_agent_job, so every one of those must still exist when it goes.
     # SQLite does not enforce FKs, so getting this wrong is invisible locally
@@ -5723,6 +5781,10 @@ def auto_sync_upstream_status_for_tenant(tenant_id):
 def auto_sync_upstream_status_with_context():
     with app.app_context():
         for t in Tenant.query.filter_by(status="active").all():
+            # One read of the whole list feeds the dashboard's cost summary and
+            # refreshes most customers' status, so the loop below only looks up
+            # the ones the list didn't have.
+            upstream_costs.read_lists_for_tenant(sys.modules[__name__], t.id)
             auto_sync_upstream_status_for_tenant(t.id)
 
 
@@ -7704,6 +7766,7 @@ def delete_subscription_plan(plan_id):
         if not plan:
             return jsonify({'message': 'Subscription plan not found!'}), 404
         
+        tenant_query(UpstreamPlanLink).filter_by(subscription_plan_id=plan.id).delete()
         db.session.delete(plan)
         db.session.commit()
         return jsonify({'message': 'Subscription plan deleted successfully!'}), 200
@@ -12784,6 +12847,8 @@ whatsapp_inbox_routes.register_inbox_routes(app, sys.modules[__name__])
 
 import wa_connect_routes
 wa_connect_routes.register_wa_connect_routes(app, sys.modules[__name__])
+import upstream_costs_routes
+upstream_costs_routes.register_upstream_costs_routes(app, sys.modules[__name__])
 wa_messages.register_wa_message_routes(app, sys.modules[__name__])
 
 import customer_import
@@ -15126,6 +15191,7 @@ def update_upstream_provider(provider_id):
     if not provider:
         return jsonify({'message': 'Upstream provider not found!'}), 404
     try:
+        account = (provider.product, provider.portal_url, provider.portal_username)
         provider.name = data.get('name', provider.name)
         provider.product = data.get('product', provider.product)
         if 'portal_url' in data:
@@ -15140,6 +15206,8 @@ def update_upstream_provider(provider_id):
             provider.status = data['status']
         if 'balance' in data:
             _adjust_balance(provider, 'upstream', data['balance'], data)
+        if account != (provider.product, provider.portal_url, provider.portal_username):
+            upstream_costs.forget_read(sys.modules[__name__], provider)
         db.session.commit()
         return jsonify({'message': 'Upstream provider updated successfully!', 'provider': provider.to_dict()}), 200
     except Exception as e:
@@ -15161,6 +15229,7 @@ def delete_upstream_provider(provider_id):
         if tenant_query(UpstreamProviderPayment).filter_by(upstream_provider_id=provider.id).first():
             return jsonify({'error': 'Cannot delete a provider with existing ledger history.'}), 400
 
+        upstream_costs.forget_read(sys.modules[__name__], provider)
         db.session.delete(provider)
         db.session.commit()
         return jsonify({'message': 'Upstream provider deleted successfully!'}), 200

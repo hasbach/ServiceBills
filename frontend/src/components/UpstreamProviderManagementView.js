@@ -11,10 +11,12 @@ import {
     Delete as DeleteIcon,
     AttachMoney as TopupIcon,
     Receipt as RenewalCostIcon,
-    History as HistoryIcon
+    History as HistoryIcon,
+    Link as LinkIcon
 } from '@mui/icons-material';
 import { apiService, useAppContext } from '../context/AppContext';
 import EntryActions from './EntryActions';
+import UpstreamPlanLinksDialog from './UpstreamPlanLinksDialog';
 
 const PRODUCT_LABELS = { proradius: 'PROradius', radiusnew: 'radiusnew', krypton: 'Krypton', manual: 'Manual' };
 
@@ -25,6 +27,7 @@ const UpstreamProviderManagementView = () => {
     const { setSnackbar, user } = useAppContext();
     const isAdmin = (user?.role || '').split(',').map((r) => r.trim()).includes('admin');
     const [historyProviderId, setHistoryProviderId] = useState(null);
+    const [linkingProvider, setLinkingProvider] = useState(null);
     const [providers, setProviders] = useState([]);
     // Every customer for the renewal-cost picker -- this used to reuse the
     // Subscriptions page's current (paginated, status-filtered) list.
@@ -208,6 +211,11 @@ const UpstreamProviderManagementView = () => {
                                                 <RenewalCostIcon fontSize="small" />
                                             </IconButton>
                                         </Tooltip>
+                                        <Tooltip title="Link plans">
+                                            <IconButton color="primary" onClick={() => setLinkingProvider(p)}>
+                                                <LinkIcon fontSize="small" />
+                                            </IconButton>
+                                        </Tooltip>
                                         <Tooltip title="View History">
                                             <IconButton color="secondary" onClick={() => openHistoryDialog(p.id)}>
                                                 <HistoryIcon fontSize="small" />
@@ -234,6 +242,21 @@ const UpstreamProviderManagementView = () => {
                         </TableBody>
                     </Table>
                 </TableContainer>
+            )}
+
+            {linkingProvider && (
+                <UpstreamPlanLinksDialog providerId={linkingProvider.id} providerName={linkingProvider.name}
+                    onClose={() => setLinkingProvider(null)}
+                    onSaved={async (readAgain) => {
+                        const { id } = linkingProvider;
+                        setLinkingProvider(null);
+                        try {
+                            if (readAgain) await apiService.refreshUpstreamCosts({ provider_id: id, force: true });
+                            setSnackbar({ open: true, message: readAgain ? 'Saved. Reading the upstream page again.' : 'Plan links saved.', severity: 'success' });
+                        } catch (err) {
+                            setSnackbar({ open: true, message: "Saved, but the upstream page couldn't be read again. Use the button on the dashboard.", severity: 'warning' });
+                        }
+                    }} />
             )}
 
             {/* Edit/Add Provider Dialog */}

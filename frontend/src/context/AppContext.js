@@ -186,6 +186,11 @@ const rawApiService = {
     deleteUpstreamEntry: (id, entryId, reason) => api.delete(`/upstream-providers/${id}/entries/${entryId}`, { data: { reason } }),
     topupUpstreamProvider: (id, data) => api.post(`/upstream-providers/${id}/topup`, data),
     recordUpstreamRenewalCost: (id, data) => api.post(`/upstream-providers/${id}/renewal-cost`, data),
+    // Who expires today/tomorrow on each upstream and what it costs, and plan links
+    fetchUpstreamCosts: () => api.get('/upstream-costs'),
+    refreshUpstreamCosts: (data) => api.post('/upstream-costs/refresh', data || {}),
+    fetchUpstreamPlanLinks: (id) => api.get(`/upstream-providers/${id}/plan-links`),
+    saveUpstreamPlanLinks: (id, data) => api.put(`/upstream-providers/${id}/plan-links`, data),
 
     // Router/device live actions. The Mikrotik Server model was folded into
     // NetworkDevice -- see
