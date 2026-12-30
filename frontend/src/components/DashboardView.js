@@ -33,6 +33,7 @@ import {
 } from '@mui/icons-material';
 import { useAppContext } from '../context/AppContext.js';
 import KpiTile from './ui/KpiTile';
+import UpstreamCosts from './UpstreamCosts';
 
 const toISODate = (date) => {
     const year = date.getFullYear();
@@ -118,7 +119,7 @@ const SectionHeading = ({ children, sx }) => (
 );
 
 const DashboardView = ({ onShowCustomers }) => {
-    const { apiService, setSnackbar } = useAppContext();
+    const { apiService, setSnackbar, hasModule } = useAppContext();
     const [metrics, setMetrics] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -368,6 +369,10 @@ const DashboardView = ({ onShowCustomers }) => {
                     />
                 </Grid>
             </Grid>
+
+            {hasModule?.('upstream_sync') && (
+                <UpstreamCosts heading={<SectionHeading sx={{ mb: 0 }}>Upstream renewals</SectionHeading>} />
+            )}
 
             {/* Period money summary */}
             <SectionHeading sx={{ mt: 4 }}>Revenue &amp; Expenses — Selected Period</SectionHeading>

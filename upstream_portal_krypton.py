@@ -253,24 +253,29 @@ def _find_subscriber_row(page, username, username_col_index):
 
 
 def _parse_status(row, status_col_index):
-    text = row.locator("td:visible").nth(status_col_index).inner_text().strip().lower()
+    return status_from_text(row.locator("td:visible").nth(status_col_index).inner_text())
+
+
+def status_from_text(text):
+    text = text.strip().lower()
     for needle, status in _STATUS_TEXT_MAP:
         if needle in text:
             return status
     return "unknown"
 
 
-def _apply_near_expiry_override(status, expiry):
+def _apply_near_expiry_override(status, expiry, today=None):
     """Overrides 'online' or 'unknown' with 'near_expiry' when `expiry` is
     today or within the next _NEAR_EXPIRY_WINDOW_DAYS days -- see the
     _NEAR_EXPIRY_WINDOW_DAYS comment above for why this can't be done from
     Status text alone. Deliberately does NOT override 'offline', 'expired',
     'blocked', or 'quota_exceeded' -- those are already more specific,
     already-confirmed-live signals and take priority over a computed one.
+    `today` is the business's own date; without it the UTC date is used.
     """
     if status not in ("online", "unknown") or expiry is None:
         return status
-    days_until_expiry = (expiry.date() - datetime.utcnow().date()).days
+    days_until_expiry = (expiry.date() - (today or datetime.utcnow().date())).days
     if 0 <= days_until_expiry <= _NEAR_EXPIRY_WINDOW_DAYS:
         return "near_expiry"
     return status
