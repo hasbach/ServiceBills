@@ -1,6 +1,6 @@
 # Upstream expiries and costs on the dashboard, and plan links
 
-**Status (2026-12-30): built and tested on local copies of the portal pages. Not yet run against a real portal.**
+**Status (2026-12-30): the five real portals were looked at signed in, read only, and the page scripts were run on them by hand. The whole read, with the app's own login and headless browser, has only run on local copies of those pages.**
 
 ## What it answers
 
@@ -22,13 +22,25 @@ For admin and finance (this app's "manager" role): per upstream, how many users 
 
 - One login, whole list. Reads only: Krypton through the DataTables API (no clicks); PROradius by the page controls in its pagination bar.
 - Columns are found by heading. What the reseller pays is preferred over a bare "Price"; a retail heading ("User Price") is never chosen automatically. The owner can pick the column in "Link plans".
-- PROradius' list has no price column, so its own plan list ("Services") is tried.
+- No list shows the reseller's cost, so it is read elsewhere on the same portal (below).
 - A failed read keeps the last good one and records the reason.
 - Runs in the daily status-sync job (same opt-in switch) and from the button on the dashboard, always in the background.
 
-## Not confirmed on a real portal
+## What the real portals show (2026-12-30)
 
-Krypton's plan and cost column names; PROradius' pagination markup and the contents of its Services page; whether either shows the reseller's price outside the Renew window. If PROradius' list can't be paged, the customers ServiceBills knows are looked up one by one, as the status sync does.
+| Portal | List | What a renewal costs the reseller |
+|---|---|---|
+| Classic Krypton (MYISP, Farah Net) | `#example-1`, 35 columns | Plans > List Plans, "Price", plus "F.Q. Price" when the subscriber's F-Q is ON |
+| New Krypton app (Smart Networks) | `/dashboard/users/list`, React, Previous/Next pager | Plans > My Plans Summary, same columns |
+| PROradius 4.29 (Terra), 5.25 (Northern) | `/users`; columns differ, `data-key` names don't | List Transactions: "Renew" amounts of the current month. The dashboard's "Renew forecast" fills one missing plan price per day |
+
+- Checked against each portal's transaction report: the plan price is what left the balance. "Selling Price" is the reseller's own field and is never used.
+- PROradius prices are kept between reads, because the transaction list starts empty every month.
+- The page number buttons carry Tailwind classes with the word "disabled", and a page being loaded shows one "Loading..." row. Both broke the first version of the script and are in the tests now.
+
+## The per-customer status sync is affected by the same changes, and is not changed here
+
+`upstream_portal_krypton.py` looks for the old login form, so it can't open Smart's new app. `upstream_portal.py` reads the expiry from column 9, which neither PROradius version has now, and compares the whole first cell with the username, which fails on 4.29. A successful list read writes the same status and expiry for every listed customer, so the daily job recovers them; the "sync now" button on one customer does not.
 
 ## Later, not built
 

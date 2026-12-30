@@ -122,7 +122,9 @@ def _store(appmod, tenant_id, target, ok, result):
     } for s in {s['username'][:150]: s for s in result['subscribers']}.values()])
     read.status, read.last_error, read.read_at, read.complete = 'ok', None, now, result['complete']
     read.headers = [h[:100] for h in result['headers']]
-    read.prices = result['prices']
+    # PROradius only shows prices as this month's renewals: keep the last one
+    # seen of a plan nobody renewed yet this month.
+    read.prices = {**((read.prices or {}) if target.product == 'proradius' else {}), **result['prices']}
     read.plan_column_used, read.cost_column_used = result['plan_column'], result['cost_column']
     # The same three fields, from the same portal, as the per-customer sync.
     by_username = {s['username']: s for s in result['subscribers']}

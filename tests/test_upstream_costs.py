@@ -60,7 +60,10 @@ def biz(app, client, monkeypatch):
             upstream_costs.read_provider(appmod, self.tid, provider)
             row = appmod.UpstreamRead.query.filter_by(upstream_provider_id=provider).first()
             if row and row.status == "ok":
-                row.read_at = at
+                row.read_at = at  # the test's clock, for the read and what it wrote on customers
+                appmod.Customer.query.filter(appmod.Customer.upstream_provider_id == provider,
+                                             appmod.Customer.upstream_last_synced_at.isnot(None)).update(
+                    {"upstream_last_synced_at": at}, synchronize_session=False)
                 appmod.db.session.commit()
 
         def summary(self, now=NOW):
@@ -109,6 +112,16 @@ def test_price_of_the_same_upstream_plan_beats_the_typed_cost(biz):
     # Two prices for one plan: neither is "the" price, so the typed cost is used.
     b.read(p, listing(sub("a"), sub("x", LATER, cost=15), sub("y", LATER, cost=16)))
     assert b.one()["today"]["cost"] == 14.0
+
+
+def test_proradius_keeps_the_last_price_of_a_plan_not_renewed_yet_this_month(biz):
+    b = biz()
+    for product, kept in (("proradius", 17.0), ("krypton", 0.0)):
+        p = b.provider(name=product, product=product)
+        b.read(p, listing(sub("a"), prices={"10M": [17.0, "USD"]}))
+        b.read(p, listing(sub("a"), prices={"20M": [25.0, "USD"]}))
+        row = next(x for x in b.summary()["providers"] if x["name"] == product)
+        assert row["today"]["cost"] == kept
 
 
 def test_link_gives_real_cost_when_the_page_cannot_be_read(biz, client):

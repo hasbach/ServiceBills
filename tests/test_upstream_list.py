@@ -64,6 +64,12 @@ class FakePage:
     def goto(self, url, **k):
         self.url = url
 
+    def fill(self, *a):
+        pass
+
+    def click(self, *a):
+        pass
+
 
 def _run(monkeypatch, provider, evaluate, usernames=()):
     page = FakePage(evaluate)
@@ -73,6 +79,7 @@ def _run(monkeypatch, provider, evaluate, usernames=()):
     def fake_playwright():
         yield SimpleNamespace(chromium=SimpleNamespace(launch=lambda headless: browser))
     monkeypatch.setattr(ul, "sync_playwright", fake_playwright)
+    monkeypatch.setattr(ul, "_EMPTY_AFTER_MS", 0)
     for adapter in (upstream_portal, upstream_portal_krypton):
         monkeypatch.setattr(adapter, "_login", lambda page, provider: None)
     result = ul.list_subscribers(provider, list(usernames), TODAY)
@@ -80,8 +87,10 @@ def _run(monkeypatch, provider, evaluate, usernames=()):
     return result
 
 
-def _krypton(rows, headers=HEADERS, cap=1000):
+def _krypton(rows, headers=HEADERS, cap=1000, plans=()):
     def evaluate(js, arg):
+        if js == ul.PRICE_LIST_JS:
+            return {"has": True, "link": "https://example.test/plans" if plans else None, "read": list(plans)}[arg["action"]]
         n = arg["length"]
         shown = rows[arg["page"] * n:][:min(n, cap)]
         return {"headers": headers, "rows": shown, "total": len(rows), "pages": -(-len(rows) // n)}
@@ -94,7 +103,57 @@ def test_krypton_reads_every_page_with_plan_and_reseller_price(monkeypatch):
     assert ok and result["complete"] and len(result["subscribers"]) == 230
     assert (result["plan_column"], result["cost_column"]) == ("Service", "Reseller Price")
     assert result["subscribers"][0] == {"username": "user0", "plan": "10M", "status": "near_expiry", "cost": 18.0,
-                                        "currency": "USD", "expiry": datetime(2026, 12, 30, 12)}
+                                        "currency": "USD", "expiry": datetime(2026, 12, 30, 12), "free_quota": False}
+
+
+# The headings and prices the real portals show (Dec 30, 2026).
+PLANS = {"headers": ["Service", "Price", "F.Q. Price", "Pool Price", "Plan Real Name", "Plan Selling Cost", "Edit"],
+         "rows": [["5MB", "14 USD", "1 USD", "0", "5MB", "20", "Edit Info"],
+                  ["4MB", "12 USD", "1 USD", "0", "4MB", "19", "Edit Info"], ["Old", "0 USD", "", "0", "", "", ""]]}
+
+
+def test_krypton_cost_comes_from_the_plan_list_with_the_free_quota(monkeypatch):
+    headers = ["Username", "Status", "Service", "Expiry Date", "F-Q", "Selling Price"]
+    rows = [["a", "Online", "5MB", "2026-12-31 12:30:00", "ON", "0"], ["b", "Online", "5MB", "2026-12-31 12:30:00", "OFF", "0"],
+            ["c", "Online", "9MB", "2026-12-31 12:30:00", "ON", "0"]]
+    ok, result = _run(monkeypatch, _provider(), _krypton(rows, headers, plans=[PLANS]))
+    assert ok and [s["cost"] for s in result["subscribers"]] == [15.0, 14.0, None]
+    assert result["prices"] == {"5MB": [14.0, "USD"], "4MB": [12.0, "USD"]} and result["cost_column"] is None
+
+
+def _new_krypton(rows, size=25):
+    state = {"page": 1}
+    headers = ["", "", "Full Name", "Username", "Status", "Service/Plan", "Expiry Date", "Free Quota"]
+
+    def evaluate(js, arg):
+        if js == ul.PRICE_LIST_JS:
+            return False if arg["action"] == "has" else [{
+                "headers": ["Service", "Price", "F.Q. Price", "Selling Cost"], "rows": [["SMART-5M", "15", "0", ""]]}]
+        assert js == ul.KRYPTON_NEW_PAGE_JS
+        if arg["action"] == "next":
+            state["page"] = arg["page"]
+            return {"clicked": True}
+        shown = rows[(state["page"] - 1) * size:state["page"] * size]
+        return {"loading": False, "headers": headers, "rows": [{"cells": r} for r in shown], "total": len(rows),
+                "hasNext": state["page"] * size < len(rows)}
+    return evaluate
+
+
+def test_the_new_krypton_app_is_recognised_and_read(monkeypatch):
+    rows = [["", "", "n", f"u{i}", "Online", "SMART-5M", "Jan 30, 2027, 02:00 PM", "ON"] for i in range(60)]
+    rows.append(["", "", "n", "last", "Expired", "SMART-5M", "Dec 30, 2026, 02:00 PM", "ON"])
+    ok, result = _run(monkeypatch, _provider(), _new_krypton(rows))
+    assert ok and result["complete"] and len(result["subscribers"]) == 61 and result["plan_column"] == "Service/Plan"
+    last = result["subscribers"][-1]
+    assert (last["expiry"], last["status"], last["cost"]) == (datetime(2026, 12, 30, 14), "expired", 15.0)
+
+
+def test_a_portal_address_typed_without_https_still_opens(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ul, "_read_krypton", lambda page, provider, *a: seen.append(provider.portal_url) or (
+        {}, [], {}, True))
+    _run(monkeypatch, _provider(portal_url="portal.example.test"), None)
+    assert seen == ["https://portal.example.test"]
 
 
 def test_krypton_portal_that_caps_the_page_size_skips_nobody(monkeypatch):
@@ -149,28 +208,61 @@ def _pro_row(name, chip="chip bg-success"):
     return {"cells": [name, "n", "a", "p", "r", "10M", "", "", "", "2026-12-31 12:00"], "chip": chip}
 
 
-def _proradius(rows, pager=True, total=None, tables=()):
-    state = {"page": 1}
+TX_HEADERS = ["Date", "Type", "Username", "From → To", "Amount", "Balance", "Service", "Details"]
+
+
+def _tx(kind, plan, amount):
+    return {"cells": ["", kind, "u", "", amount, "", plan, ""], "chip": ""}
+
+
+def _proradius(rows, pager=True, total=None, transactions=(), forecast=""):
+    state = {"page": 1, "rows": None}
 
     def evaluate(js, arg):
         if js == ul.PRICE_LIST_JS:
-            return "https://example.test/services" if arg["action"] == "link" and tables else list(tables) or None
+            return forecast
+        listed, headers = (list(transactions), TX_HEADERS) if state["rows"] == "tx" else (rows, PRO_HEADERS)
         if arg["action"] == "next":
             state["page"] = arg["page"]
             return {"clicked": pager}
+        if arg["page"] == 1 and state["page"] != 1:  # the walk of the second list
+            state.update(page=1, rows="tx")
+            listed, headers = list(transactions), TX_HEADERS
         n = state["page"]
-        return {"headers": PRO_HEADERS, "rows": rows[(n - 1) * 10:n * 10], "total": total,
-                "hasNext": pager and n * 10 < len(rows)}
+        return {"loading": False, "headers": headers, "rows": listed[(n - 1) * 10:n * 10], "total": total,
+                "hasNext": pager and n * 10 < len(listed)}
     return evaluate
 
 
-def test_proradius_walks_the_pages_and_reads_the_plan_list(monkeypatch):
+def test_proradius_walks_the_pages_and_prices_plans_from_their_renewals(monkeypatch):
     rows = [_pro_row(f"u{i}") for i in range(25)] + [_pro_row("off", "chip bg-danger")]
-    tables = [{"headers": ["Name", "Price"], "rows": [["10M", "$17"], ["20M", "0"], ["", "$1"]]}]
-    ok, result = _run(monkeypatch, _provider("proradius"), _proradius(rows, tables=tables))
+    moves = [_tx("Days", "—", "0.7"), _tx("Transfer", "—", "350"), _tx("Renew", "10M", "17"), _tx("Renew", "10M", "16")]
+    ok, result = _run(monkeypatch, _provider("proradius"), _proradius(rows, transactions=moves))
     assert ok and result["complete"] and len(result["subscribers"]) == 26
     assert result["subscribers"][-1]["status"] == "offline"
+    # The newest renewal's price; days added and money transferred are not prices.
     assert result["cost_column"] is None and result["prices"] == {"10M": [17.0, "USD"]}
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Renew forecast Customers expiring in the next 3 days and what their renewals bring 1 customers · $18.00 "
+     "Today 0 users $0.00 Tomorrow 1 users $18.00 Day after 0 users $0.00", [(0, 0.0), (1, 18.0)]),
+    ("RENEW FORECAST (NEXT 3 DAYS) TODAY 2 · $ 32 TOMORROW 0 · $ 0 DAY AFTER 0 · $ 0", [(2, 32.0), (0, 0.0)]),
+    ("Dashboard, loading", None),
+])
+def test_proradius_forecast_is_read_from_both_versions(text, expected):
+    assert ul._read_forecast(FakePage(lambda js, arg: text)) == expected
+
+
+def test_forecast_prices_a_plan_only_when_it_counts_the_same_users():
+    due = [{"plan": p, "expiry": datetime(2026, 12, 31, 16)} for p in ("A", "A", "B")]
+    prices = {"B": [18.0, None]}
+    ul._price_from_forecast(prices, [(0, 0.0), (3, 48.0)], due, TODAY)
+    assert prices["A"] == [15.0, "USD"]
+    prices = {"B": [18.0, None]}
+    ul._price_from_forecast(prices, [(0, 0.0), (4, 66.0)], due, TODAY)
+    ul._price_from_forecast(prices, None, due, TODAY)
+    assert "A" not in prices
 
 
 def test_proradius_without_a_usable_pager_looks_up_known_customers(monkeypatch):
