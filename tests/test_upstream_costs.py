@@ -88,6 +88,9 @@ def test_counts_and_costs_come_from_the_upstream_page(biz):
     assert (row["both_days"]["users"], row["both_days"]["cost"]) == (3, 61.0)
     assert (row["all_active"]["users"], row["all_active"]["cost"]) == (4, 86.0)
     assert row["not_in_servicebills"] == 3
+    # Who they are, soonest first; "old" has expired and "a" is a customer.
+    assert [(x["username"], x["expires"]) for x in row["unlinked"]] == [
+        ("b", TODAY.date().isoformat()), ("c", TOMORROW.date().isoformat()), ("d", LATER.date().isoformat())]
     assert b.summary()["totals"]["both_days"]["cost"] == 61.0
 
 
@@ -159,7 +162,7 @@ def test_link_prices_a_subscriber_missing_in_servicebills(biz, client):
     assert b.one()["today"]["cost"] == 14.0
 
 
-@pytest.mark.parametrize("reason", ["timeout", "auth_failed", "scrape_failed", "empty_list"])
+@pytest.mark.parametrize("reason", ["unreachable", "timeout", "auth_failed", "scrape_failed", "empty_list"])
 def test_failed_read_keeps_the_last_good_one_then_falls_back(biz, reason):
     b = biz()
     p, plan = b.provider(), b.plan(cost=14)

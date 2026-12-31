@@ -65,6 +65,26 @@ it('says when figures are typed data, a cost is missing or a read failed', async
     expect(within(screen.getByTestId('upstream-total')).getByText('$103.00')).toBeInTheDocument();
 });
 
+it('lists the upstream users that no customer is linked to', async () => {
+    mockApi.fetchUpstreamCosts.mockResolvedValue(summary(provider({
+        not_in_servicebills: 2, unlinked: [
+            { username: 'x9', plan: '10M', expires: '2027-01-17' }, { username: 'y2', plan: null, expires: '2027-01-30' }],
+    })));
+    render(<UpstreamCosts />);
+    const card = within(await screen.findByTestId('upstream-1'));
+    expect(card.getByText(/2 users on the upstream aren't linked/)).toBeInTheDocument();
+    expect(card.queryByText('x9')).toBeNull();
+    fireEvent.click(card.getByText('Show who'));
+    expect(card.getAllByTestId('unlinked-user').map((x) => x.textContent)).toEqual(['x910MJan 17', 'y2Jan 30']);
+    fireEvent.click(card.getByText('Hide'));
+});
+
+it('says when a page never opened from the server', async () => {
+    mockApi.fetchUpstreamCosts.mockResolvedValue(summary(provider({ error: 'unreachable' })));
+    render(<UpstreamCosts />);
+    expect(await screen.findByText(/didn't open from the ServiceBills server/)).toBeInTheDocument();
+});
+
 it('does not call the figures "Upstream page" when the costs were typed', async () => {
     mockApi.fetchUpstreamCosts.mockResolvedValue(summary(
         provider({ all_active: b(10, 140, 0, 10) }), provider({ id: 2, all_active: b(10, 140, 4, 6) })));

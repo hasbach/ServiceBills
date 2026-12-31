@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-    Alert, Box, Button, Card, Chip, CircularProgress, Collapse, Skeleton, Stack, Typography,
+    Alert, Box, Button, Card, Chip, CircularProgress, Collapse, Link, Skeleton, Stack, Typography,
 } from '@mui/material';
 import {
     ExpandLess as ExpandLessIcon, ExpandMore as ExpandMoreIcon, Link as LinkIcon, Refresh as RefreshIcon,
@@ -12,7 +12,8 @@ const POLL_MS = 5000;
 
 export const ERROR_TEXT = {
     auth_failed: "couldn't sign in. Check the portal address, username and password.",
-    timeout: "didn't answer.",
+    unreachable: "didn't open from the ServiceBills server. If it opens on your computer, ask them if they block the server's address.",
+    timeout: 'took too long to answer.',
     scrape_failed: "opened, but the page looks different from what ServiceBills knows.",
     empty_list: 'showed an empty list.',
     provider_changed: 'was changed during the read. Read it again.',
@@ -108,12 +109,42 @@ const People = ({ people, currency }) => (
     </Box>
 );
 
+// Active on the upstream, but on no ServiceBills customer of that upstream.
+const Unlinked = ({ list }) => {
+    const [open, setOpen] = useState(false);
+    if (!list?.length) return null;
+    return (
+        <>
+            <Typography variant="body2" color="warning.main" sx={{ mt: 0.5 }}>
+                {users(list.length)} on the upstream {list.length === 1 ? "isn't" : "aren't"} linked to a ServiceBills customer.{' '}
+                <Link component="button" type="button" variant="body2" onClick={() => setOpen(!open)} aria-expanded={open}
+                    sx={{ verticalAlign: 'baseline' }}>
+                    {open ? 'Hide' : 'Show who'}
+                </Link>
+            </Typography>
+            <Collapse in={open} unmountOnExit>
+                {list.map((x) => (
+                    <Box key={x.username} data-testid="unlinked-user" sx={{ display: 'flex', justifyContent: 'space-between', gap: 2, py: 0.75, borderBottom: '1px solid', borderColor: 'divider' }}>
+                        <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                            <Typography variant="body2" sx={{ fontWeight: 600 }} dir="auto">{x.username}</Typography>
+                            {x.plan && <Typography variant="caption" color="text.secondary" component="div" dir="auto">{x.plan}</Typography>}
+                        </Box>
+                        <Typography variant="body2" color="text.secondary" sx={{ flexShrink: 0 }}>{shortDay(x.expires)}</Typography>
+                    </Box>
+                ))}
+                <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.5 }}>
+                    The date is when it expires there. To link one, put its username and this upstream on the customer in ServiceBills.
+                </Typography>
+            </Collapse>
+        </>
+    );
+};
+
 const ProviderCard = ({ provider: p, summary, onLink }) => {
     const [open, setOpen] = useState(false);
     const notes = [
         p.error && `The last read failed: ${p.name} ${ERROR_TEXT[p.error] || 'could not be read.'}`,
         p.users_from === 'upstream' && !p.complete && "The page's list couldn't be read to its end, so the rest comes from your ServiceBills customers.",
-        p.not_in_servicebills > 0 && `${users(p.not_in_servicebills)} on the upstream ${p.not_in_servicebills === 1 ? "isn't" : "aren't"} linked to a ServiceBills customer.`,
         p.not_on_upstream > 0 && `${p.not_on_upstream} active ServiceBills ${p.not_on_upstream === 1 ? "customer isn't" : "customers aren't"} on the upstream page.`,
         p.no_expiry > 0 && `${users(p.no_expiry)} with no expiry date ${p.no_expiry === 1 ? 'is' : 'are'} left out.`,
     ].filter(Boolean);
@@ -138,6 +169,7 @@ const ProviderCard = ({ provider: p, summary, onLink }) => {
                 </Typography>
             )}
             {notes.map((n) => <Typography key={n} variant="body2" color="warning.main" sx={{ mt: 0.5 }}>{n}</Typography>)}
+            <Unlinked list={p.unlinked} />
             {p.people.length > 0 && (
                 <>
                     <Button size="small" sx={{ mt: 1, ml: -0.5 }} onClick={() => setOpen(!open)} aria-expanded={open}

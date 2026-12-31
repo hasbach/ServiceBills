@@ -312,7 +312,7 @@ def build_summary(appmod, tenant_id, now=None):
                         if c.subscription_expiry_date else None
                 rows.append((day, None, c))
 
-        buckets, people, no_expiry, unknown_users = {p: _Bucket() for p in PERIODS}, [], 0, 0
+        buckets, people, no_expiry, unlinked = {p: _Bucket() for p in PERIODS}, [], 0, []
         for day, sub, customer in rows:
             if day is None:
                 no_expiry += 1
@@ -323,7 +323,7 @@ def build_summary(appmod, tenant_id, now=None):
             amount = convert(money) if money else None
             buckets['all_active'].add(amount, source)
             if customer is None:
-                unknown_users += 1
+                unlinked.append({'username': sub.username, 'plan': sub.plan_name, 'expires': day.isoformat()})
             if day > tomorrow:
                 continue
             when = 'today' if day == today else 'tomorrow'
@@ -350,7 +350,8 @@ def build_summary(appmod, tenant_id, now=None):
             'complete': bool(fresh and read.complete),
             'cost_column': read.cost_column_used if read else None,
             'cost_column_confirmed': bool(read and read.cost_column),
-            'not_in_servicebills': unknown_users if fresh else 0,
+            'not_in_servicebills': len(unlinked),
+            'unlinked': sorted(unlinked, key=lambda x: (x['expires'], norm(x['username']))),
             'not_on_upstream': len(unlisted) if fresh and read.complete else 0,
             'no_expiry': no_expiry,
             **{p: buckets[p].to_dict() for p in PERIODS}, 'people': people})
