@@ -187,12 +187,14 @@ def test_krypton_failures_are_reported_not_guessed(monkeypatch, answer, reason):
 
 
 @pytest.mark.parametrize("message,reason", [
-    ("Page.goto: net::ERR_CONNECTION_REFUSED at https://example.test", "timeout"),
+    ("Page.goto: net::ERR_CONNECTION_REFUSED at https://example.test", "unreachable"),
+    ("Page.goto: Timeout 20000ms exceeded.\nCall log:\n  - navigating to \"https://example.test/\"", "unreachable"),
+    ("Page.wait_for_selector: Timeout 20000ms exceeded.", "timeout"),
     ("Execution context was destroyed", "scrape_failed"),
 ])
-def test_a_site_that_is_down_is_not_called_a_changed_page(monkeypatch, message, reason):
+def test_a_page_that_never_opens_is_told_from_a_slow_or_changed_one(monkeypatch, message, reason):
     def evaluate(js, arg):
-        raise ul.PlaywrightError(message)
+        raise (ul.PlaywrightTimeoutError if "Timeout" in message else ul.PlaywrightError)(message)
     assert _run(monkeypatch, _provider(), evaluate) == (False, reason)
 
 

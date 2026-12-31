@@ -469,6 +469,13 @@ def _prices_in(table):
     return prices
 
 
+def _never_opened(error):
+    """True when a page never came, so the cause is between this server and the
+    portal (blocked, down, no such address) and not in how the page is read."""
+    text = str(error)
+    return text.startswith('Page.goto: Timeout') or 'net::ERR' in text
+
+
 def list_subscribers(provider, usernames, today):
     """Log in once and read the provider's whole list.
 
@@ -476,7 +483,7 @@ def list_subscribers(provider, usernames, today):
     plan_column and cost_column; `usernames` are the ones ServiceBills links to
     it. Returns (True, {'subscribers': [...], 'headers': [...], 'plan_column',
     'cost_column', 'prices', 'complete': bool}) or (False, reason), with the
-    same reasons as the per-customer sync plus 'empty_list'."""
+    same reasons as the per-customer sync plus 'empty_list' and 'unreachable'."""
     if not provider.portal_url or not provider.portal_username or not provider.portal_password:
         return False, 'auth_failed'
     if not re.match(r'https?://', provider.portal_url, re.I):  # typed as a bare "portal.example.net"
@@ -498,11 +505,10 @@ def list_subscribers(provider, usernames, today):
         return False, 'auth_failed'
     except PlaywrightTimeoutError as e:
         logger.warning('Upstream list: timed out for provider %s: %s', provider.id, e)
-        return False, 'timeout'
+        return False, 'unreachable' if _never_opened(e) else 'timeout'
     except (ListUnreadable, PlaywrightError) as e:
         logger.warning('Upstream list: unreadable for provider %s: %s', provider.id, e)
-        # net::ERR_... is the network (site down, refused, no such address), not the page.
-        return False, 'timeout' if 'net::ERR' in str(e) else 'scrape_failed'
+        return False, 'unreachable' if _never_opened(e) else 'scrape_failed'
     except Exception:
         logger.exception('Upstream list: unexpected error for provider %s', provider.id)
         return False, 'scrape_failed'
